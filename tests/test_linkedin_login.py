@@ -737,17 +737,19 @@ class FakeLoginPage:
     def __init__(self, landing_url):
         self.url = None
         self._landing_url = landing_url
-        self.filled, self.pressed = [], []
+        self.filled, self.pressed, self.filters = [], [], []
         self.goto_url = None
 
     def goto(self, url, **_kwargs):
         self.goto_url = self.url = url
 
     def locator(self, selector):
-        field = mock.Mock()
-        field.first.fill.side_effect = lambda value, **_kw: self.filled.append((selector, value))
-        field.first.press.side_effect = self._submit
-        return field
+        matches = mock.Mock()
+        matches.filter.side_effect = lambda **kwargs: self.filters.append(kwargs) or visible
+        visible = mock.Mock()
+        visible.first.fill.side_effect = lambda value, **_kw: self.filled.append((selector, value))
+        visible.first.press.side_effect = self._submit
+        return matches
 
     def _submit(self, key):
         self.pressed.append(key)
@@ -781,6 +783,11 @@ class LoginTest(unittest.TestCase):
         self.assertEqual([value for _, value in self.page.filled], ["me@example.com", "secret"])
         self.assertEqual(self.page.pressed, ["Enter"])
         self.browser.close.assert_called_once()
+
+    def test_fills_only_the_visible_copy_of_the_form(self):
+        # The page renders the form twice and hides one copy: filling a hidden field times out
+        self.login()
+        self.assertEqual(self.page.filters, [{"visible": True}, {"visible": True}])
 
     def test_uses_the_proxy_and_the_browsers_own_user_agent(self):
         modules, _page, _context, browser = fake_login_playwright()

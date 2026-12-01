@@ -49,7 +49,9 @@ _UA_PLATFORMS = {
     "win32": "Windows NT 10.0; Win64; x64",
 }
 
-# Login form fields: the classic page has ids, the newer one only standard attributes
+# Login form fields: the classic page has ids, the newer one only standard attributes.
+# The newer page renders the form twice (one copy per screen size) and hides one of them,
+# so the fields are always taken among the visible matches
 _USERNAME_SELECTOR = 'input#username, input[name="session_key"], input[autocomplete="username"], input[type="email"]'
 _PASSWORD_SELECTOR = 'input[type="password"]'
 
@@ -298,8 +300,8 @@ def login(email: str, password: str, user_agent: str | None = None, proxy: str |
                                           locale="pt-BR")
             page = context.new_page()
             page.goto(LOGIN_URL, wait_until="domcontentloaded", timeout=PAGE_TIMEOUT_MS)
-            page.locator(_USERNAME_SELECTOR).first.fill(email, timeout=LOGIN_TIMEOUT_MS)
-            password_field = page.locator(_PASSWORD_SELECTOR).first
+            page.locator(_USERNAME_SELECTOR).filter(visible=True).first.fill(email, timeout=LOGIN_TIMEOUT_MS)
+            password_field = page.locator(_PASSWORD_SELECTOR).filter(visible=True).first
             password_field.fill(password, timeout=LOGIN_TIMEOUT_MS)
             password_field.press("Enter")
             try:
