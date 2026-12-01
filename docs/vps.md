@@ -46,6 +46,21 @@ O dono grava com o nano (nunca colar no chat):
 Cole o modelo de `deploy/bot.env.example`, preencha, salve com Ctrl+O e saia com Ctrl+X.
 Conferir sem mostrar o valor: `stat -c '%a %U' /etc/vagas-bot/bot.env` → `600 deploy`.
 
+### Login automático do LinkedIn
+
+Com `LINKEDIN_EMAIL`, `LINKEDIN_PASSWORD` e `BOT_ENV_FILE=/etc/vagas-bot/bot.env` no `bot.env`, o bot entra de novo
+quando o `li_at` expira e grava o cookie novo nesse arquivo (a pasta `/etc/vagas-bot` é do `deploy`, então ele
+consegue trocar o arquivo). Conferir sem mostrar o valor: `grep -c '^LINKEDIN_PASSWORD=.' /etc/vagas-bot/bot.env`
+→ `1`. Testar na hora, pelo WARP como a rodada (o `main.py` lê o `BOT_ENV_FILE` sozinho, sem passar pelo shell,
+então a senha pode ter `$`, `;` e aspas):
+
+```bash
+( cd /opt/vagas-bot/app && BOT_ENV_FILE=/etc/vagas-bot/bot.env PLAYWRIGHT_BROWSERS_PATH=/opt/vagas-bot/ms-playwright \
+  /opt/vagas-bot/venv/bin/python main.py --renew-linkedin-cookie )
+```
+
+Se o LinkedIn pedir verificação (código por e-mail), entre uma vez pelo navegador e grave o `li_at` à mão.
+
 ## Instalar
 
 ```bash

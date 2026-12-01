@@ -7,6 +7,7 @@ import importlib
 import os
 import sqlite3
 import sys
+import tempfile
 import types
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -728,6 +729,243 @@ class BuscarPostsComLoginStoreTest(unittest.TestCase):
         with mock.patch.object(main, "BRAVE_API_KEY", None):
             self.run_with(return_value=[logged_post()])
         main.enviar_telegram.assert_called_once()
+
+
+class FakeLoginPage:
+    """Login form whose submit lands on `landing_url` (None: stays on the login page)."""
+
+    def __init__(self, landing_url):
+        self.url = None
+        self._landing_url = landing_url
+        self.filled, self.pressed = [], []
+        self.goto_url = None
+
+    def goto(self, url, **_kwargs):
+        self.goto_url = self.url = url
+
+    def locator(self, selector):
+        field = mock.Mock()
+        field.first.fill.side_effect = lambda value, **_kw: self.filled.append((selector, value))
+        field.first.press.side_effect = self._submit
+        return field
+
+    def _submit(self, key):
+        self.pressed.append(key)
+        if self._landing_url:
+            self.url = self._landing_url
+
+    def wait_for_url(self, predicate, **_kwargs):
+        if not predicate(self.url):
+            raise FakeTimeout()
+
+
+def fake_login_playwright(landing_url="https://www.linkedin.com/feed/", cookies=None):
+    modules, _page, context, browser = fake_playwright()
+    page = FakeLoginPage(landing_url)
+    context.new_page.return_value = page
+    context.cookies.return_value = [{"name": "li_at", "value": "new-cookie"}] if cookies is None else cookies
+    return modules, page, context, browser
+
+
+class LoginTest(unittest.TestCase):
+
+    def login(self, **fake):
+        modules, page, context, browser = fake_login_playwright(**fake)
+        self.page, self.context, self.browser = page, context, browser
+        with mock.patch.dict(sys.modules, modules):
+            return linkedin_login.login("me@example.com", "secret", proxy="socks5h://127.0.0.1:40000")
+
+    def test_fills_the_form_and_returns_the_new_cookie(self):
+        self.assertEqual(self.login(), "new-cookie")
+        self.assertEqual(self.page.goto_url, linkedin_login.LOGIN_URL)
+        self.assertEqual([value for _, value in self.page.filled], ["me@example.com", "secret"])
+        self.assertEqual(self.page.pressed, ["Enter"])
+        self.browser.close.assert_called_once()
+
+    def test_uses_the_proxy_and_the_browsers_own_user_agent(self):
+        modules, _page, _context, browser = fake_login_playwright()
+        with mock.patch.dict(sys.modules, modules):
+            linkedin_login.login("me@example.com", "secret", proxy="socks5h://127.0.0.1:40000")
+            launch = sys.modules["playwright.sync_api"].sync_playwright().__enter__.return_value.chromium.launch
+        self.assertEqual(launch.call_args.kwargs["proxy"], {"server": "socks5://127.0.0.1:40000"})
+        kwargs = browser.new_context.call_args.kwargs
+        self.assertIn("Chrome/140.0.7339.16", kwargs["user_agent"])
+        self.assertEqual(kwargs["locale"], "pt-BR")
+
+    def test_verification_page_raises_login_challenge(self):
+        with self.assertRaises(linkedin_login.LoginChallenge):
+            self.login(landing_url="https://www.linkedin.com/checkpoint/challenge/AgF")
+        self.browser.close.assert_called_once()
+
+    def test_staying_on_the_login_page_raises_login_rejected(self):
+        with self.assertRaises(linkedin_login.LoginRejected):
+            self.login(landing_url=None)
+
+    def test_feed_without_cookie_raises_login_rejected(self):
+        with self.assertRaises(linkedin_login.LoginRejected):
+            self.login(cookies=[{"name": "li_at", "value": '"delete me"'}])
+
+
+class LoginResultTest(unittest.TestCase):
+
+    def test_feed_with_cookie_is_a_login(self):
+        self.assertEqual(linkedin_login.login_result("https://www.linkedin.com/feed/",
+                                                     [{"name": "li_at", "value": COOKIE}]), COOKIE)
+
+    def test_checkpoint_wins_over_a_cookie(self):
+        with self.assertRaises(linkedin_login.LoginChallenge):
+            linkedin_login.login_result("https://www.linkedin.com/checkpoint/lg/login-submit",
+                                        [{"name": "li_at", "value": COOKIE}])
+
+    def test_login_page_is_rejected(self):
+        with self.assertRaises(linkedin_login.LoginRejected):
+            linkedin_login.login_result("https://www.linkedin.com/login", [{"name": "li_at", "value": COOKIE}])
+
+    def test_left_login_form(self):
+        self.assertFalse(linkedin_login.left_login_form("https://www.linkedin.com/login/"))
+        self.assertFalse(linkedin_login.left_login_form("https://www.linkedin.com/uas/login?x=1"))
+        self.assertTrue(linkedin_login.left_login_form("https://www.linkedin.com/feed/"))
+        self.assertTrue(linkedin_login.left_login_form("https://www.linkedin.com/checkpoint/challenge/x"))
+
+    def test_session_cookie_skips_deleted_values(self):
+        cookies = [{"name": "li_at", "value": '"delete me"'}, {"name": "li_at", "value": COOKIE}]
+        self.assertEqual(linkedin_login.session_cookie(cookies), COOKIE)
+
+
+class RenovarCookieLinkedinTest(unittest.TestCase):
+    """Expired li_at with LINKEDIN_EMAIL/LINKEDIN_PASSWORD: the bot signs in again."""
+
+    def setUp(self):
+        self.db = FakeStore()
+        main._enviados_sessao.clear()
+        main._avisos.clear()
+        self.addCleanup(main._avisos.clear)
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        self.env_path = os.path.join(tmp, "bot.env")
+        with open(self.env_path, "w") as f:
+            f.write(f"TOKEN=x\nLINKEDIN_LI_AT={COOKIE}\n")
+        patches = [
+            mock.patch.object(main, "LINKEDIN_LI_AT", COOKIE),
+            mock.patch.object(main, "LINKEDIN_EMAIL", "me@example.com"),
+            mock.patch.object(main, "LINKEDIN_PASSWORD", "secret"),
+            mock.patch.object(main, "BOT_ENV_FILE", self.env_path),
+            mock.patch.object(main, "BRAVE_API_KEY", "key"),
+            mock.patch.object(main, "enviar_telegram", return_value=True),
+            mock.patch.object(main.time, "sleep"),
+            mock.patch.object(main.linkedin_posts, "search_posts", return_value=[]),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+
+    def search_by_cookie(self, cookie, *args, **kwargs):
+        if cookie == COOKIE:
+            raise linkedin_login.LoginExpired("/login")
+        return [logged_post()]
+
+    def run_with(self, **login):
+        with mock.patch.object(main.linkedin_login, "search_posts", side_effect=self.search_by_cookie) as logged, \
+                mock.patch.object(main.linkedin_login, "login", **login) as signed_in:
+            main.buscar_posts_linkedin(self.db)
+        return logged, signed_in
+
+    def saved_env(self):
+        with open(self.env_path) as f:
+            return f.read()
+
+    def test_new_cookie_is_saved_and_the_search_runs_with_it(self):
+        logged, signed_in = self.run_with(return_value="new-cookie")
+        signed_in.assert_called_once_with("me@example.com", "secret", proxy=main.SCRAPER_PROXY)
+        self.assertEqual([c.args[0] for c in logged.call_args_list], [COOKIE, "new-cookie"])
+        self.assertEqual(self.saved_env(), "TOKEN=x\nLINKEDIN_LI_AT=new-cookie\n")
+        main.enviar_telegram.assert_called_once()
+        self.assertEqual(main._avisos, [])
+        main.linkedin_posts.search_posts.assert_not_called()
+        self.assertIsNone(self.db.linkedin_session(main._hash_cookie("new-cookie")).expired_at)
+
+    def test_verification_alerts_and_falls_back_to_brave(self):
+        self.run_with(side_effect=linkedin_login.LoginChallenge("/checkpoint/challenge"))
+        self.assertEqual(main._avisos, [(Source.LINKEDIN_POSTS, main.AVISO_LOGIN_VERIFICACAO)])
+        self.assertIn(f"LINKEDIN_LI_AT={COOKIE}", self.saved_env())
+        main.linkedin_posts.search_posts.assert_called_once()
+
+    def test_failed_login_pauses_the_old_cookie(self):
+        self.run_with(side_effect=linkedin_login.LoginRejected("/login"))
+        self.assertEqual(main._avisos, [(Source.LINKEDIN_POSTS, main.AVISO_LOGIN_RECUSADO)])
+        main._avisos.clear()
+        _logged, signed_in = self.run_with(return_value="new-cookie")
+        # Paused for a day: no new login attempt on the next round
+        signed_in.assert_not_called()
+
+    def test_browser_error_alerts_with_its_first_line_only(self):
+        self.run_with(side_effect=RuntimeError("Locator.fill: Timeout 30000ms exceeded.\nCall log:\n  - waiting"))
+        erro = "Locator.fill: Timeout 30000ms exceeded."
+        self.assertEqual(main._avisos, [(Source.LINKEDIN_POSTS, main.AVISO_LOGIN_FALHOU.format(erro=erro))])
+
+    def test_cookie_that_cannot_be_saved_still_serves_this_round(self):
+        os.remove(self.env_path)
+        logged, _ = self.run_with(return_value="new-cookie")
+        self.assertEqual(logged.call_args.args[0], "new-cookie")
+        self.assertEqual(len(main._avisos), 1)
+        self.assertIn("não consegui gravar o cookie novo", main._avisos[0][1])
+
+    def test_cookie_that_cannot_be_saved_does_not_sign_in_every_round(self):
+        os.remove(self.env_path)
+        self.run_with(return_value="new-cookie")
+        # The next rounds read the old cookie again from the file: it must be paused for a day
+        self.assertIsNotNone(self.db.linkedin_session(main._hash_cookie(COOKIE)).expired_at)
+
+    def test_new_cookie_also_refused_pauses_it(self):
+        with mock.patch.object(main.linkedin_login, "search_posts",
+                               side_effect=linkedin_login.LoginExpired("/login")), \
+                mock.patch.object(main.linkedin_login, "login", return_value="new-cookie"):
+            main.buscar_posts_linkedin(self.db)
+        self.assertEqual(main._avisos, [(Source.LINKEDIN_POSTS, main.AVISO_COOKIE_LINKEDIN)])
+        self.assertIsNotNone(self.db.linkedin_session(main._hash_cookie("new-cookie")).expired_at)
+
+    def test_without_credentials_only_alerts(self):
+        with mock.patch.object(main, "LINKEDIN_PASSWORD", None):
+            _logged, signed_in = self.run_with(return_value="new-cookie")
+        signed_in.assert_not_called()
+        self.assertEqual(main._avisos, [(Source.LINKEDIN_POSTS, main.AVISO_COOKIE_LINKEDIN)])
+
+    def test_cli_renews_without_searching(self):
+        with mock.patch.object(main.linkedin_login, "login", return_value="new-cookie"), \
+                mock.patch.object(main.linkedin_login, "search_posts") as logged:
+            self.assertEqual(main.renew_linkedin_cookie_now(self.db), 0)
+        logged.assert_not_called()
+        self.assertIn("LINKEDIN_LI_AT=new-cookie", self.saved_env())
+
+    def test_bot_env_file_is_read_without_a_shell(self):
+        with open(self.env_path, "w") as f:
+            f.write("LINKEDIN_PASSWORD=ab$1;c'd\n")
+        with mock.patch.dict(os.environ, {"BOT_ENV_FILE": self.env_path}, clear=True):
+            main.carregar_env()
+            self.assertEqual(os.environ["LINKEDIN_PASSWORD"], "ab$1;c'd")
+
+    def test_browser_error_without_message_shows_its_type(self):
+        self.run_with(side_effect=TimeoutError())
+        self.assertEqual(main._avisos, [(Source.LINKEDIN_POSTS, main.AVISO_LOGIN_FALHOU.format(erro="TimeoutError"))])
+
+    def test_cli_flag_only_renews_and_runs_no_search(self):
+        with mock.patch.object(main, "TOKEN", "t"), mock.patch.object(main, "CHAT_ID", "c"), \
+                mock.patch.object(main, "from_env", return_value=self.db), \
+                mock.patch.dict(os.environ, {main.ENV_REQUIRE_SCRAPER_PROXY: ""}), \
+                mock.patch.object(main, "send_queued_jobs") as send_jobs, \
+                mock.patch.object(main, "buscar_posts_linkedin") as linkedin_round, \
+                mock.patch.object(main.linkedin_login, "login", return_value="new-cookie") as signed_in, \
+                mock.patch.object(main.linkedin_login, "search_posts") as logged:
+            self.assertEqual(main.main(["--renew-linkedin-cookie"]), 0)
+        signed_in.assert_called_once()
+        logged.assert_not_called()
+        linkedin_round.assert_not_called()
+        send_jobs.assert_not_called()
+        main.enviar_telegram.assert_not_called()
+        self.assertIn("LINKEDIN_LI_AT=new-cookie", self.saved_env())
+
+    def test_cli_without_credentials_fails(self):
+        with mock.patch.object(main, "LINKEDIN_EMAIL", None):
+            self.assertEqual(main.renew_linkedin_cookie_now(self.db), 1)
 
 
 if __name__ == "__main__":

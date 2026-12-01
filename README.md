@@ -91,6 +91,8 @@ TELEGRAM_TOKEN=seu_token_aqui
 CHAT_ID_GRUPO=seu_chat_id_aqui
 BRAVE_API_KEY=sua_chave_brave   # opcional: publicações do LinkedIn e busca na web
 LINKEDIN_LI_AT=seu_cookie_li_at # opcional: publicações do LinkedIn com login
+LINKEDIN_EMAIL=seu_email        # opcional: renova o LINKEDIN_LI_AT sozinho quando expira
+LINKEDIN_PASSWORD=sua_senha     # opcional: idem
 PB_URL=https://job-search-api.tektonsoftware.com.br # endereço do PocketBase
 PB_BOT_EMAIL=email_da_conta_do_bot
 PB_BOT_PASSWORD=senha_da_conta_do_bot
@@ -257,6 +259,8 @@ Busca **publicações** (posts) do LinkedIn das últimas 24h, como "estamos cont
 - **Sem login (reserva)**: pesquisa `site:linkedin.com/posts` na [Brave Search API](https://brave.com/search/api/). Requer `BRAVE_API_KEY`. Só é usado sem cookie ou com o cookie expirado. A Brave indexa poucas publicações recentes, então costuma achar pouco. O código fica em `linkedin_posts.py`.
 
 **Cookie expirado:** quando o LinkedIn pede login de novo (ou fica redirecionando a página em círculo, o `ERR_TOO_MANY_REDIRECTS`), o bot manda no aviso *"O login do LinkedIn expirou. Atualize o cookie (secret LINKEDIN_LI_AT)."* e para de abrir o LinkedIn até o secret mudar, para não insistir numa sessão barrada. A cada `INTERVALO_LEMBRETE_COOKIE_HORAS` (24h) ele tenta uma vez: se o mesmo cookie voltou a valer (ex.: você resolveu uma verificação de segurança no navegador), a busca volta sozinha; se não, o aviso se repete. Ao trocar o secret, a busca logada volta na execução seguinte. O estado fica na coleção `linkedin_sessions` do PocketBase, que guarda só uma impressão digital (hash) do cookie, nunca o valor.
+
+**Login automático:** com `LINKEDIN_EMAIL` e `LINKEDIN_PASSWORD`, quando o cookie expira o bot entra de novo pelo formulário do LinkedIn (no mesmo navegador sem janela e pelo mesmo proxy da busca), grava o `li_at` novo em `BOT_ENV_FILE` (na VPS, `/etc/vagas-bot/bot.env`; local, o `.env`) e repete a busca, sem aviso. O LinkedIn criptografa a senha e confere o navegador dentro da própria página, por isso o login não é uma chamada HTTP. Se o LinkedIn pedir verificação (código por e-mail, captcha) ou recusar a senha, o bot avisa e espera 24h para tentar de novo, como sem as credenciais. Para renovar na hora: `python main.py --renew-linkedin-cookie`.
 
 > **Risco:** automação com conta pessoal vai contra os termos do LinkedIn, e os servidores do GitHub usam IP de datacenter. Por isso a busca logada roda no máximo uma vez por hora (`INTERVALO_POSTS_LINKEDIN_LOGIN_MIN`). Mesmo assim, o LinkedIn pode pedir verificação ou restringir a conta.
 

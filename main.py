@@ -12,7 +12,7 @@ import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
 
 import gupy
-from env_file import load_env_file
+from env_file import load_env_file, set_env_value
 from http_proxy import scraper_proxies, warp_is_on
 import inhire_discovery
 import job_track
@@ -37,6 +37,11 @@ AVISO_SEM_BS4 = "LinkedIn desligado: falta instalar o beautifulsoup4 (pip instal
 DIRETORIO_ATUAL = os.path.dirname(os.path.abspath(__file__))
 
 def carregar_env():
+    # BOT_ENV_FILE (on the VPS, /etc/vagas-bot/bot.env) is read as plain KEY=value, not by a shell,
+    # so a password keeps its $, ; and quotes when the bot is run by hand
+    bot_env_file = os.getenv("BOT_ENV_FILE")
+    if bot_env_file:
+        load_env_file(bot_env_file)
     load_env_file(os.path.join(DIRETORIO_ATUAL, '.env'))
 
 carregar_env()
@@ -46,6 +51,11 @@ CHAT_ID = os.getenv("CHAT_ID_GRUPO")
 BRAVE_API_KEY = os.getenv("BRAVE_API_KEY")
 # li_at cookie of a logged-in LinkedIn session: posts come from LinkedIn's own search
 LINKEDIN_LI_AT = os.getenv("LINKEDIN_LI_AT")
+# Email and password of the same LinkedIn account: with both, the bot signs in again when li_at expires
+LINKEDIN_EMAIL = os.getenv("LINKEDIN_EMAIL")
+LINKEDIN_PASSWORD = os.getenv("LINKEDIN_PASSWORD")
+# File that receives the new li_at so the next rounds use it (on the VPS, /etc/vagas-bot/bot.env)
+BOT_ENV_FILE = os.getenv("BOT_ENV_FILE") or os.path.join(DIRETORIO_ATUAL, '.env')
 # Set by the workflow to WARP's local SOCKS proxy: Cloudflare blocks the runners' datacenter IPs
 SCRAPER_PROXY = os.getenv("SCRAPER_PROXY")
 # "true" on the VPS: without the proxy no source runs, so no job site sees the VPS's own IP
@@ -143,6 +153,19 @@ INTERVALO_POSTS_LINKEDIN_LOGIN_MIN = 60
 # sozinha; se não, repete o aviso.
 INTERVALO_LEMBRETE_COOKIE_HORAS = 24
 AVISO_COOKIE_LINKEDIN = "O login do LinkedIn expirou. Atualize o cookie (secret LINKEDIN_LI_AT)."
+# Com LINKEDIN_EMAIL e LINKEDIN_PASSWORD, o bot entra de novo sozinho quando o cookie
+# expira e grava o cookie novo em BOT_ENV_FILE. Só tenta quando o cookie cai, e com o
+# cookie caído só volta a tentar depois de INTERVALO_LEMBRETE_COOKIE_HORAS: poucos
+# logins seguidos, para o LinkedIn não estranhar a conta.
+AVISO_LOGIN_VERIFICACAO = ("O login do LinkedIn expirou e o LinkedIn pediu uma verificação ao entrar de novo. "
+                           "Entre pelo navegador e atualize o cookie (LINKEDIN_LI_AT).")
+# Staying on the login page means a wrong password or an inline captcha: the bot cannot tell which
+AVISO_LOGIN_RECUSADO = ("O login do LinkedIn expirou e não consegui entrar de novo: senha errada ou o LinkedIn "
+                        "pediu para provar que não é robô. Entre pelo navegador; se entrar, atualize o cookie "
+                        "(LINKEDIN_LI_AT).")
+AVISO_LOGIN_FALHOU = "O login do LinkedIn expirou e não consegui entrar de novo ({erro}). Atualize o cookie (LINKEDIN_LI_AT)."
+AVISO_COOKIE_NAO_GRAVADO = ("Entrei de novo no LinkedIn, mas não consegui gravar o cookie novo ({erro}). "
+                            "Atualize o cookie (LINKEDIN_LI_AT); o bot tenta entrar de novo em 24h.")
 
 # Web toda — páginas das últimas 24h em qualquer site (blogs, portais de vagas,
 # sites de empresas...), também via Brave Search (código em web_search.py).
@@ -871,14 +894,82 @@ def estado_login_linkedin(db: Store, cookie, agora=None):
     db.save_linkedin_session(chave, searched_at=agora)
     return "ok"
 
-def marcar_login_expirado(db: Store, cookie, erros, agora=None):
+def marcar_login_expirado(db: Store, cookie, erros, agora=None, aviso=AVISO_COOKIE_LINKEDIN):
     agora = agora or datetime.now(timezone.utc)
     db.save_linkedin_session(_hash_cookie(cookie), expired_at=agora, reminded_at=agora)
-    erros.append(AVISO_COOKIE_LINKEDIN)
+    erros.append(aviso)
 
 def marcar_login_valido(db: Store, cookie):
     """LinkedIn aceitou o cookie: tira a pausa, se havia (o mesmo cookie voltou a valer)."""
     db.save_linkedin_session(_hash_cookie(cookie), expired_at=None, reminded_at=None)
+
+class LinkedinLoginFailed(RuntimeError):
+    """Signing in again did not give a new li_at; the message is the alert to send."""
+
+
+def renew_linkedin_cookie(db: Store, erros) -> bool:
+    """Signs in with LINKEDIN_EMAIL/LINKEDIN_PASSWORD and switches to the new li_at.
+
+    The cookie goes to BOT_ENV_FILE for the next rounds and to LINKEDIN_LI_AT for
+    this one. False without credentials; raises LinkedinLoginFailed when the
+    login does not go through. A cookie that cannot be saved still serves this
+    round, with an alert.
+    """
+    global LINKEDIN_LI_AT
+    if not LINKEDIN_EMAIL or not LINKEDIN_PASSWORD:
+        return False
+    print("   🔑 Entrando de novo no LinkedIn com e-mail e senha...")
+    try:
+        # No USER_AGENT here, like the search: the browser's own version and OS
+        cookie = linkedin_login.login(LINKEDIN_EMAIL, LINKEDIN_PASSWORD, proxy=SCRAPER_PROXY)
+    except linkedin_login.LoginChallenge as e:
+        print(f"   🛑 O LinkedIn pediu verificação ({e})")
+        raise LinkedinLoginFailed(AVISO_LOGIN_VERIFICACAO) from None
+    except linkedin_login.LoginRejected as e:
+        print(f"   🛑 O LinkedIn não aceitou o login ({e})")
+        raise LinkedinLoginFailed(AVISO_LOGIN_RECUSADO) from None
+    except Exception as e:
+        print(f"   ⚠️  Erro no login: {e}")
+        # Playwright errors carry a multi-line call log: the first line says what failed
+        raise LinkedinLoginFailed(AVISO_LOGIN_FALHOU.format(erro=(str(e).splitlines() or [type(e).__name__])[0])) from None
+    try:
+        set_env_value(BOT_ENV_FILE, "LINKEDIN_LI_AT", cookie)
+        print(f"   ✅ Cookie novo gravado em {BOT_ENV_FILE}")
+    except OSError as e:
+        print(f"   ⚠️  Cookie novo não gravado: {e}")
+        aviso = AVISO_COOKIE_NAO_GRAVADO.format(erro=e.strerror or e)
+        if LINKEDIN_LI_AT:
+            # The next rounds read the old cookie again: paused, or each round would sign in again
+            marcar_login_expirado(db, LINKEDIN_LI_AT, erros, aviso=aviso)
+        else:
+            erros.append(aviso)
+    LINKEDIN_LI_AT = cookie
+    # The new cookie starts its own interval: the search below counts as its first access
+    db.save_linkedin_session(_hash_cookie(cookie), searched_at=datetime.now(timezone.utc))
+    return True
+
+
+def renew_linkedin_cookie_now(db: Store) -> int:
+    """--renew-linkedin-cookie: signs in right away, without waiting for the cookie to expire."""
+    erros = []
+    try:
+        renewed = renew_linkedin_cookie(db, erros)
+    except LinkedinLoginFailed as e:
+        print(f"❌ {e}")
+        return 1
+    if not renewed:
+        print("❌ Defina LINKEDIN_EMAIL e LINKEDIN_PASSWORD.")
+        return 1
+    for erro in erros:
+        print(f"⚠️  {erro}")
+    return 0
+
+
+def _search_logged_posts(filtro):
+    # No USER_AGENT here: linkedin_login builds one that matches the browser it launches
+    return linkedin_login.search_posts(LINKEDIN_LI_AT, filtro["termo"], ROLAGENS_POSTS_LINKEDIN,
+                                       period=PERIODO_POSTS_LINKEDIN_LOGIN, proxy=SCRAPER_PROXY)
+
 
 def _posts_com_login(db, erros):
     """Busca logada. False quando ela não pôde rodar (cookie caído, sem Playwright): vale a reserva."""
@@ -886,13 +977,22 @@ def _posts_com_login(db, erros):
         return False
     for filtro in FILTROS_POSTS_LINKEDIN_LOGIN:
         print(f"\n   🔎 {filtro['nome']} (logado)...")
+        used_cookie = LINKEDIN_LI_AT
         try:
-            # No USER_AGENT here: linkedin_login builds one that matches the browser it launches
-            posts = linkedin_login.search_posts(LINKEDIN_LI_AT, filtro["termo"], ROLAGENS_POSTS_LINKEDIN,
-                                                period=PERIODO_POSTS_LINKEDIN_LOGIN, proxy=SCRAPER_PROXY)
+            try:
+                posts = _search_logged_posts(filtro)
+            except linkedin_login.LoginExpired as e:
+                print(f"   🔒 O LinkedIn pediu login de novo ({e}): cookie expirado")
+                if not renew_linkedin_cookie(db, erros):
+                    raise
+                used_cookie = LINKEDIN_LI_AT
+                posts = _search_logged_posts(filtro)
+        except LinkedinLoginFailed as e:
+            marcar_login_expirado(db, used_cookie, erros, aviso=str(e))
+            return False
         except linkedin_login.LoginExpired as e:
-            print(f"   🔒 O LinkedIn pediu login de novo ({e}): cookie expirado")
-            marcar_login_expirado(db, LINKEDIN_LI_AT, erros)
+            print(f"   🔒 Cookie recusado ({e})")
+            marcar_login_expirado(db, used_cookie, erros)
             return False
         except ImportError:
             print("   ⚠️  Busca logada desativada: instale o playwright (pip install playwright)")
@@ -1316,6 +1416,8 @@ def parse_args(argv):
                       help="cria a fila de descrição das vagas já enviadas")
     mode.add_argument("--fetch-descriptions", action="store_true", help="busca a descrição das vagas enviadas")
     mode.add_argument("--check-proxy", action="store_true", help="confere o WARP antes da rodada")
+    mode.add_argument("--renew-linkedin-cookie", action="store_true",
+                      help="entra no LinkedIn com LINKEDIN_EMAIL/LINKEDIN_PASSWORD e grava o cookie novo")
     parser.add_argument("--send-now", action="store_true", help="com --source: envia cada vaga assim que encontrada")
     parser.add_argument("--defer-unreachable", action="store_true",
                         help="banco fora do ar: sai com código 75, sem avisar, para outra máquina tentar")
@@ -1359,11 +1461,14 @@ def main(argv=()):
             enviar_telegram(montar_aviso(_avisos))
         return EXIT_PROXY_DOWN
 
-    if (args.source or args.fetch_descriptions) and os.getenv(ENV_REQUIRE_SCRAPER_PROXY) == "true" \
-            and not SCRAPER_PROXY:
+    if (args.source or args.fetch_descriptions or args.renew_linkedin_cookie) \
+            and os.getenv(ENV_REQUIRE_SCRAPER_PROXY) == "true" and not SCRAPER_PROXY:
         # --check-proxy already alerted at the start of the round
         print("❌ SCRAPER_PROXY vazio com REQUIRE_SCRAPER_PROXY=true: este passo não roda.")
         sys.exit(EXIT_PROXY_DOWN)
+
+    if args.renew_linkedin_cookie:
+        return renew_linkedin_cookie_now(db)
 
     # Parallel jobs only save their problems: the --send-alerts step sends one alert for all
     parallel_step = bool(args.source or args.failed or args.send_jobs or args.backfill_descriptions

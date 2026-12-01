@@ -4,6 +4,11 @@ Opens LinkedIn's own content search, filtered by post date and sorted by date,
 so it finds posts that search engines never index. The li_at cookie comes from a
 browser where the account is logged in (DevTools → Application → Cookies).
 
+login() signs in with email and password to get a new li_at when the old one
+expires. LinkedIn encrypts the password and fingerprints the browser inside the
+page itself (the HAR of a manual login shows both), so the login has to go
+through the real form in a browser: replaying the HTTP request does not work.
+
 When the cookie is no longer valid, LinkedIn redirects to a login page, drops
 the cookie or loops through redirects, and search_posts raises LoginExpired.
 A refused page raises SearchBlocked, and a page with neither posts nor the
@@ -19,12 +24,19 @@ from urllib.parse import quote, urlencode, urlparse
 from http_proxy import playwright_proxy
 
 SEARCH_URL = "https://www.linkedin.com/search/results/content/"
+LOGIN_URL = "https://www.linkedin.com/login"
+# Where LinkedIn asks for a code sent by email, a captcha or an app approval
+CHALLENGE_PATH = "/checkpoint"
 # Where LinkedIn sends a session it no longer accepts
 LOGIN_PATHS = ("/login", "/uas/login", "/checkpoint", "/authwall", "/signup")
+# Pages of the login form itself: the browser leaves them once LinkedIn answers the form
+LOGIN_FORM_PATHS = ("/login", "/uas/login")
 # A rejected li_at can also make LinkedIn bounce the page between redirects
 # until Chromium gives up, instead of landing on a login page
 REDIRECT_LOOP_ERROR = "ERR_TOO_MANY_REDIRECTS"
 PAGE_TIMEOUT_MS = 45_000
+# After submitting the form, the page navigates away from /login once LinkedIn answers
+LOGIN_TIMEOUT_MS = 30_000
 RESULTS_TIMEOUT_MS = 20_000  # search results load after the page itself
 SCROLL_WAIT_MS = 2_500       # each scroll loads the next batch of posts
 # Brazil has no daylight saving time since 2019
@@ -36,6 +48,10 @@ _UA_PLATFORMS = {
     "darwin": "Macintosh; Intel Mac OS X 10_15_7",
     "win32": "Windows NT 10.0; Win64; x64",
 }
+
+# Login form fields: the classic page has ids, the newer one only standard attributes
+_USERNAME_SELECTOR = 'input#username, input[name="session_key"], input[autocomplete="username"], input[type="email"]'
+_PASSWORD_SELECTOR = 'input[type="password"]'
 
 # Class names are generated hashes that change on every deploy: only these attributes are stable.
 # Each result card is componentkey="update-card-focus<key>FeedType_FLAGSHIP_SEARCH".
@@ -70,9 +86,27 @@ class ResultsNotFound(RuntimeError):
     """The page showed neither posts nor the "no results" message."""
 
 
-def is_login_wall(url: str) -> bool:
+class LoginChallenge(RuntimeError):
+    """LinkedIn asked for a verification (email code, captcha, app approval) the bot cannot answer."""
+
+
+class LoginRejected(RuntimeError):
+    """LinkedIn kept the browser on the login page: wrong email or password, or the login was refused."""
+
+
+def _path_in(url: str, paths: tuple[str, ...]) -> bool:
+    """True when the URL's path is one of `paths` or below one of them."""
     path = urlparse(url).path
-    return any(path == p or path.startswith(p + "/") for p in LOGIN_PATHS)
+    return any(path == p or path.startswith(p + "/") for p in paths)
+
+
+def is_login_wall(url: str) -> bool:
+    return _path_in(url, LOGIN_PATHS)
+
+
+def left_login_form(url: str) -> bool:
+    """True once the browser is off the login form (on the feed, or on a verification page)."""
+    return not _path_in(url, LOGIN_FORM_PATHS)
 
 
 def build_search_url(query: str, period: str = "past-24h") -> str:
@@ -122,10 +156,32 @@ def _author(card) -> str:
     return "Autor não informado"
 
 
+def session_cookie(cookies: list[dict]) -> str | None:
+    """Value of a live li_at, or None when LinkedIn removed or blanked it."""
+    for cookie in cookies:
+        if cookie.get("name") == "li_at" and cookie.get("value", "").strip('"') not in DELETED_COOKIE_VALUES:
+            return cookie["value"]
+    return None
+
+
 def cookie_dropped(cookies: list[dict]) -> bool:
     """True when LinkedIn removed or blanked li_at, i.e. it ended the session."""
-    values = [c.get("value", "") for c in cookies if c.get("name") == "li_at"]
-    return not values or all(v.strip('"') in DELETED_COOKIE_VALUES for v in values)
+    return session_cookie(cookies) is None
+
+
+def login_result(url: str, cookies: list[dict]) -> str:
+    """li_at of a finished login, read from where the browser landed and its cookies.
+
+    Raises LoginChallenge on a verification page and LoginRejected when the
+    browser is still on a login page or has no session cookie.
+    """
+    path = urlparse(url).path
+    if _path_in(url, (CHALLENGE_PATH,)):
+        raise LoginChallenge(path)
+    li_at = session_cookie(cookies)
+    if li_at is None or is_login_wall(url):
+        raise LoginRejected(path)
+    return li_at
 
 
 def parse_posts(page_html: str, payloads: list[str], now: datetime | None = None) -> list[dict]:
@@ -220,6 +276,38 @@ def search_posts(li_at: str, query: str, scrolls: int = 2, user_agent: str | Non
                 # navigation error ("execution context was destroyed"), not a timeout
                 _check_session(page, context)
                 raise
+        finally:
+            browser.close()
+
+
+def login(email: str, password: str, user_agent: str | None = None, proxy: str | None = None) -> str:
+    """Sign in through LinkedIn's login form and return the new li_at cookie.
+
+    Uses the same browser setup as search_posts (proxy, user agent, locale), so
+    LinkedIn sees the session come from where it is used. Raises LoginChallenge,
+    LoginRejected, ImportError when Playwright is not installed, or Playwright's
+    own errors when the form does not load.
+    """
+    from playwright.sync_api import TimeoutError as PlaywrightTimeout
+    from playwright.sync_api import sync_playwright
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch(proxy=playwright_proxy(proxy))
+        try:
+            context = browser.new_context(user_agent=user_agent or browser_user_agent(browser.version),
+                                          locale="pt-BR")
+            page = context.new_page()
+            page.goto(LOGIN_URL, wait_until="domcontentloaded", timeout=PAGE_TIMEOUT_MS)
+            page.locator(_USERNAME_SELECTOR).first.fill(email, timeout=LOGIN_TIMEOUT_MS)
+            password_field = page.locator(_PASSWORD_SELECTOR).first
+            password_field.fill(password, timeout=LOGIN_TIMEOUT_MS)
+            password_field.press("Enter")
+            try:
+                page.wait_for_url(left_login_form, timeout=LOGIN_TIMEOUT_MS)
+            except PlaywrightTimeout:
+                # Still on the login page (wrong password, refused login): login_result says which
+                pass
+            return login_result(page.url, context.cookies("https://www.linkedin.com"))
         finally:
             browser.close()
 
