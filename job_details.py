@@ -258,6 +258,10 @@ def fetch_details(link: str, *, user_agent: str, proxy: str | None, timeout: flo
             raise DetailsError(DetailsFailure.BLOCKED, f"o site respondeu {status}")
         if status != 200:
             raise DetailsError(DetailsFailure.REFUSED, f"o site respondeu {status}")
+        content_type = response.headers.get("Content-Type", "").lower()
+        # requests assumes ISO-8859-1 for text without a charset, which garbles UTF-8 accents
+        if "text" in content_type and "charset" not in content_type:
+            response.encoding = response.apparent_encoding
         match source:
             case Source.GUPY:
                 return parse_gupy_page(response.text)

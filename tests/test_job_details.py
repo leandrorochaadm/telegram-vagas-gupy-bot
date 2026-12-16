@@ -35,7 +35,7 @@ def solides_page(json_ld: dict, seniority: str | None) -> str:
 
 
 def response(status: int = 200, text: str = "", payload=None) -> mock.Mock:
-    return mock.Mock(status_code=status, text=text, json=mock.Mock(return_value=payload))
+    return mock.Mock(status_code=status, text=text, headers={}, json=mock.Mock(return_value=payload))
 
 
 POSTING = {"@type": "JobPosting", "description": "<p>Vaga &amp; cia</p>", "employmentType": "FULL_TIME"}
@@ -187,6 +187,18 @@ class FetchDetailsTest(unittest.TestCase):
         result, get = self.fetch(link, response(text=gupy_page({"description": "D"})))
         self.assertEqual(result.text, "Descrição da vaga\nD")
         self.assertEqual(get.call_args.args[0], link)
+
+    def test_fetch_text_without_charset_uses_the_detected_encoding(self):
+        page = response(text="<html><body>ok</body></html>")
+        page.headers, page.apparent_encoding = {"Content-Type": "text/html"}, "utf-8"
+        self.fetch("https://example.com/vaga", page)
+        self.assertEqual(page.encoding, "utf-8")
+
+    def test_fetch_keeps_the_charset_sent_by_the_site(self):
+        page = response(text="<html><body>ok</body></html>")
+        page.headers, page.encoding = {"Content-Type": "text/html; charset=latin-1"}, "latin-1"
+        self.fetch("https://example.com/vaga", page)
+        self.assertEqual(page.encoding, "latin-1")
 
     def test_fetch_linkedin_uses_guest_posting_url(self):
         _, get = self.fetch("https://br.linkedin.com/jobs/view/dev-flutter-4012345/",
