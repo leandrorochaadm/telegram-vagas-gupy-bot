@@ -247,6 +247,8 @@ FILTROS_LINKEDIN = [
 | `f_WT` | Modalidade | `"2"` = remoto · `"1"` = presencial · `"3"` = híbrido |
 | `f_TPR` | Período de publicação | `"r86400"` = 24h · `"r259200"` = 3 dias · `"r604800"` = 7 dias |
 
+Filtro com `"diaria": "chave"` roda só até dar certo **uma vez por dia** (dia de Brasília). Se o LinkedIn recusar, tenta de novo na rodada seguinte. Mobile e back-end usam isso, porque só alimentam a análise semanal e menos buscas geram menos bloqueios (429). A data da última busca fica na coleção `brave_searches` do PocketBase.
+
 ---
 
 #### `FILTROS_POSTS_LINKEDIN`

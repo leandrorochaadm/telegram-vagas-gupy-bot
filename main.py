@@ -10,6 +10,7 @@ import requests
 import unicodedata
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 import gupy
 from env_file import load_env_file
@@ -94,14 +95,20 @@ FILTROS_PROGRAMATHOR = [
     # Não existe /jobs-backend nem /jobs-back-end no ProgramaThor (404): sem busca de back-end
 ]
 
+BRASILIA = ZoneInfo("America/Sao_Paulo")
+
 # LinkedIn (API guest): keywords + localização + filtros de data e modalidade.
 # f_WT=2 → remoto | f_TPR=r259200 → últimos 3 dias
 # Para outros países, altere o campo "location".
+# "diaria" (chave gravada no banco): o filtro roda só até dar certo uma vez no dia.
+# Mobile e back-end só alimentam a análise semanal, e menos buscas geram menos 429.
 FILTROS_LINKEDIN = [
     {"nome": "FLUTTER · REMOTO", "params": {"keywords": "flutter", "location": "Brazil", "f_WT": "2", "f_TPR": "r259200", "start": 0}},
     # Uma busca só para mobile (o LinkedIn recusa com 429 quando há muitas): "OR" é operador do LinkedIn
-    {"nome": "MOBILE · REMOTO",  "params": {"keywords": 'mobile OR android OR ios OR "react native" OR kotlin OR swift', "location": "Brazil", "f_WT": "2", "f_TPR": "r259200", "start": 0}},
-    {"nome": "BACKEND · REMOTO",  "params": {"keywords": 'backend OR "back-end" OR "back end"', "location": "Brazil", "f_WT": "2", "f_TPR": "r259200", "start": 0}},
+    {"nome": "MOBILE · REMOTO",  "params": {"keywords": 'mobile OR android OR ios OR "react native" OR kotlin OR swift', "location": "Brazil", "f_WT": "2", "f_TPR": "r259200", "start": 0},
+     "diaria": "linkedin_mobile"},
+    {"nome": "BACKEND · REMOTO",  "params": {"keywords": 'backend OR "back-end" OR "back end"', "location": "Brazil", "f_WT": "2", "f_TPR": "r259200", "start": 0},
+     "diaria": "linkedin_backend"},
 ]
 PAGINAS_LINKEDIN = 5  # a API guest devolve ~10 vagas por página
 # On 429, retry after growing pauses (or Retry-After, capped at the largest one), up to a total per run.
@@ -739,6 +746,12 @@ def _linkedin_get(url: str, params: dict, headers: dict, pausa_restante: int) ->
         resp = requests.get(url, params=params, headers=headers, timeout=15, proxies=scraper_proxies(SCRAPER_PROXY))
     return resp, pausa_restante
 
+def searched_today(db: Store, key: str, now: datetime) -> bool:
+    """True when the daily search `key` already succeeded on the current Brasília day."""
+    # brave_searches is a generic "key -> last search" table
+    last = db.brave_searched_at(key)
+    return last is not None and last.astimezone(BRASILIA).date() == now.astimezone(BRASILIA).date()
+
 def _varrer_linkedin(db, erros):
     if not BS4_DISPONIVEL:
         print("   ⚠️  LinkedIn desativado: instale beautifulsoup4")
@@ -751,7 +764,14 @@ def _varrer_linkedin(db, erros):
 
     pausa_restante = PAUSA_TOTAL_MAXIMA_LINKEDIN
     for filtro in FILTROS_LINKEDIN:
+        daily_key = filtro.get("diaria")
+        # UTC: the store only takes timezone-aware datetimes
+        now = datetime.now(timezone.utc)
+        if daily_key and searched_today(db, daily_key, now):
+            print(f"\n⏳ {filtro['nome']}: já buscado hoje")
+            continue
         print(f"\n   🔎 {filtro['nome']}...")
+        failed = False
         for pagina in range(PAGINAS_LINKEDIN):
             params = filtro["params"].copy()
             params["start"] = pagina * 10
@@ -762,6 +782,7 @@ def _varrer_linkedin(db, erros):
                 if resp.status_code != 200:
                     print(f"   🛑 HTTP {resp.status_code}")
                     erros.append(f"{filtro['nome']}: o LinkedIn recusou a busca ({resp.status_code}).")
+                    failed = True
                     break
 
                 soup  = BeautifulSoup(resp.text, 'html.parser')
@@ -812,7 +833,11 @@ def _varrer_linkedin(db, erros):
             except Exception as e:
                 print(f"   ⚠️  Erro: {e}")
                 erros.append(descrever_falha(filtro['nome'], e))
+                failed = True
                 break
+        # Marked only on success: a refused search is tried again in the next round
+        if daily_key and not failed:
+            db.set_brave_searched_at(daily_key, now)
 
 # --- 6b. LINKEDIN (PUBLICAÇÕES) ---
 

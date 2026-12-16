@@ -5,6 +5,7 @@ Run: python -m unittest discover -s tests -v
 import os
 import sys
 import unittest
+from datetime import datetime, timedelta, timezone
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -219,3 +220,35 @@ class LinkedinBackoffStoreTest(StoreAlertTestCase):
         get = self.run_linkedin(return_value=response(200))
         self.assertEqual(get.call_count, 1)
         self.sleep.assert_not_called()
+
+
+class LinkedinDailySearchTest(StoreAlertTestCase):
+    DAILY = [{"nome": "MOBILE", "params": {}, "diaria": "linkedin_mobile"}]
+
+    def run_linkedin(self, status=200):
+        with mock.patch.object(main, "FILTROS_LINKEDIN", self.DAILY), \
+             mock.patch.object(main, "PAGINAS_LINKEDIN", 1), \
+             mock.patch.object(main.requests, "get", return_value=response(status)) as get:
+            main.buscar_vagas_linkedin(self.db)
+        return get.call_count
+
+    def test_runs_only_once_a_day_after_succeeding(self):
+        self.assertEqual(self.run_linkedin(), 1)
+        self.assertEqual(self.run_linkedin(), 0)
+
+    def test_refused_search_is_tried_again_in_the_next_round(self):
+        self.run_linkedin(status=429)
+        self.assertEqual(self.run_linkedin(), 1)
+
+    def test_runs_again_on_the_next_day(self):
+        self.db.set_brave_searched_at("linkedin_mobile", datetime.now(timezone.utc) - timedelta(days=1))
+        self.assertEqual(self.run_linkedin(), 1)
+
+    def test_day_follows_brasilia_time(self):
+        # 02:00 UTC is still the previous day in Brasília
+        self.db.set_brave_searched_at("linkedin_mobile", datetime(2026, 10, 21, 2, tzinfo=timezone.utc))
+        self.assertFalse(main.searched_today(self.db, "linkedin_mobile", datetime(2026, 10, 21, 12, tzinfo=timezone.utc)))
+        self.assertTrue(main.searched_today(self.db, "linkedin_mobile", datetime(2026, 10, 20, 12, tzinfo=timezone.utc)))
+
+    def test_only_mobile_and_back_end_are_daily(self):
+        self.assertEqual([f.get("diaria") for f in main.FILTROS_LINKEDIN], [None, "linkedin_mobile", "linkedin_backend"])
