@@ -84,14 +84,14 @@ class RunAllTest(unittest.TestCase):
     def flags(self):
         return [next(a for a in s if a.startswith("--")) for s in self.steps]
 
-    def test_all_sources_start_together_with_send_now(self):
+    def test_sources_only_queue_and_send_jobs_sends(self):
         code, out = self.go()
         self.assertEqual(code, 0)
         self.assertEqual(len(self.spawned), len(SOURCES))
         for cmd in self.spawned:
             self.assertEqual(cmd[0], sys.executable)
             self.assertIn("-u", cmd)
-            self.assertIn("--send-now", cmd)
+            self.assertNotIn("--send-now", cmd)
         self.assertEqual(self.flags(), ["--check-proxy", "--send-jobs", "--send-alerts"])
         self.assertIn("[gupy] ✅ terminou em", out)
 
@@ -102,10 +102,22 @@ class RunAllTest(unittest.TestCase):
         self.assertEqual(self.flags(), ["--check-proxy", "--send-jobs", "--send-alerts"])
         self.assertEqual(code, 0)
 
-    def test_other_check_proxy_error_is_treated_as_warp_down(self):
-        self.codes["--check-proxy"] = 1
-        self.go()
-        self.assertEqual(self.spawned, [])
+    def test_other_check_proxy_error_starts_no_source_and_fails_the_round(self):
+        for check_code in (1, 69, 77, -9):
+            with self.subTest(check_code=check_code):
+                self.codes["--check-proxy"] = check_code
+                self.steps.clear()
+                code, out = self.go()
+                self.assertEqual(self.spawned, [])
+                self.assertNotEqual(code, 0)
+                self.assertNotIn("WARP fora do ar", out)
+                self.assertIn(f"A checagem inicial falhou (código {check_code})", out)
+                self.assertEqual(self.flags(), ["--check-proxy", "--send-jobs", "--send-alerts"])
+
+    def test_warp_down_is_still_logged_as_warp_down(self):
+        self.codes["--check-proxy"] = 78
+        _, out = self.go()
+        self.assertIn("WARP fora do ar", out)
 
     def test_failed_source_gets_failed_step_only_for_itself(self):
         procs = {name: FakeProc(0) for name in SOURCES}
@@ -162,6 +174,28 @@ class RunAllTest(unittest.TestCase):
         self.codes["--send-alerts"] = 1
         code, _ = self.go()
         self.assertEqual(code, 1)
+
+    def test_send_jobs_failure_is_logged_and_fails_the_round(self):
+        self.codes["--send-jobs"] = 69
+        code, out = self.go()
+        self.assertEqual(code, 1)
+        self.assertIn("O envio das vagas falhou ou passou do tempo (código 69)", out)
+        self.assertEqual(self.flags()[-1], "--send-alerts")
+
+    def test_send_jobs_timeout_is_logged_and_fails_the_round(self):
+        fake_step = self.run_step
+
+        def run_step(cmd, **kwargs):
+            if "--send-jobs" not in cmd:
+                return fake_step(cmd, **kwargs)
+            expired = run_all.subprocess.TimeoutExpired(cmd, run_all.SEND_TIMEOUT_S)
+            with mock.patch.object(run_all.subprocess, "run", side_effect=expired):
+                return run_all.run_step(cmd)
+
+        self.run_step = run_step
+        code, out = self.go()
+        self.assertEqual(code, 1)
+        self.assertIn("O envio das vagas falhou ou passou do tempo (código 1)", out)
 
     def test_every_outcome_has_a_log_line(self):
         for outcome in SourceOutcome:

@@ -11,11 +11,14 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import gupy  # noqa: E402
+import inhire  # noqa: E402
 import inhire_discovery  # noqa: E402
 import job_details  # noqa: E402
+import linkedin_jobs  # noqa: E402
 import linkedin_login  # noqa: E402
 import main  # noqa: E402
 import remotar  # noqa: E402
+import solides  # noqa: E402
 from fake_store import FakeStore  # noqa: E402
 from test_linkedin_login import COOKIE, fake_playwright  # noqa: E402
 
@@ -85,28 +88,34 @@ class MainRequestsTest(unittest.TestCase):
             patch.start()
             self.addCleanup(patch.stop)
 
+    def assert_all_proxied(self, get):
+        self.assertTrue(get.call_args_list)
+        for call in get.call_args_list:
+            self.assertEqual(call.kwargs["proxies"], PROXIES)
+
     def test_linkedin_get(self):
-        with mock.patch.object(main.requests, "get", return_value=ok()) as get:
-            main._linkedin_get("u", {}, {}, 0)
-        self.assertEqual(get.call_args.kwargs["proxies"], PROXIES)
+        with mock.patch.object(main, "BS4_DISPONIVEL", True), \
+                mock.patch.object(linkedin_jobs.requests, "get", return_value=ok()) as get:
+            main._varrer_linkedin(FakeStore(), [])
+        self.assert_all_proxied(get)
 
     def test_inhire_get(self):
-        with mock.patch.object(main.requests, "get", return_value=ok()) as get:
-            main._get_inhire("u", {})
-        self.assertEqual(get.call_args.kwargs["proxies"], PROXIES)
+        with mock.patch.object(inhire.inhire_discovery, "discover", return_value=["acme"]), \
+                mock.patch.object(inhire.requests, "get", return_value=ok(payload={"jobsPage": []})) as get:
+            main._varrer_inhire(FakeStore(), [])
+        self.assert_all_proxied(get)
 
     def test_solides_page(self):
-        with mock.patch.object(main.requests, "get", return_value=ok(status=500)) as get:
-            with self.assertRaises(main.FalhaFonte):
-                main._solides_pagina("remoto/flutter", 1, {})
-        self.assertEqual(get.call_args.kwargs["proxies"], PROXIES)
+        with mock.patch.object(solides.requests, "get", return_value=ok(status=500)) as get:
+            main._varrer_solides(FakeStore(), [])
+        self.assert_all_proxied(get)
 
     def test_gupy_remotar_posts_and_discovery_receive_the_proxy(self):
         with mock.patch.object(main.gupy, "search_jobs") as g:
             main._varrer_gupy(None, [])
         with mock.patch.object(main.remotar, "search_jobs") as r:
             main._varrer_remotar(None, [])
-        with mock.patch.object(main.inhire_discovery, "discover", side_effect=RuntimeError("stop")) as d:
+        with mock.patch.object(inhire.inhire_discovery, "discover", side_effect=RuntimeError("stop")) as d:
             with self.assertRaises(RuntimeError):
                 main._varrer_inhire(None, [])
         with mock.patch.object(main, "BS4_DISPONIVEL", True), \

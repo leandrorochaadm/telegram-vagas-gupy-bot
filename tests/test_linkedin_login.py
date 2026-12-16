@@ -384,41 +384,41 @@ class EstadoLoginTest(unittest.TestCase):
         main.marcar_login_expirado(self.conn, self.cursor, cookie, self.erros, agora=now)
 
     def test_first_search_is_ok(self):
-        self.assertEqual(self.estado(), "ok")
+        self.assertEqual(self.estado(), main.LoginState.OK)
 
     def test_waits_inside_interval(self):
         self.estado()
-        self.assertEqual(self.estado(now=NOW + timedelta(minutes=30)), "espera")
+        self.assertEqual(self.estado(now=NOW + timedelta(minutes=30)), main.LoginState.WAIT)
 
     def test_ok_after_interval_with_slack(self):
         self.estado()
-        self.assertEqual(self.estado(now=NOW + timedelta(minutes=55)), "ok")
+        self.assertEqual(self.estado(now=NOW + timedelta(minutes=55)), main.LoginState.OK)
 
     def test_expiry_alerts_once_then_pauses(self):
         self.estado()
         self.expire()
         self.assertEqual(self.erros, [main.AVISO_COOKIE_LINKEDIN])
-        self.assertEqual(self.estado(now=NOW + timedelta(hours=2)), "expirado")
+        self.assertEqual(self.estado(now=NOW + timedelta(hours=2)), main.LoginState.EXPIRED)
         self.assertEqual(self.erros, [main.AVISO_COOKIE_LINKEDIN])
 
     def test_retries_once_after_a_day(self):
         self.estado()
         self.expire()
-        self.assertEqual(self.estado(now=NOW + timedelta(hours=24)), "ok")
+        self.assertEqual(self.estado(now=NOW + timedelta(hours=24)), main.LoginState.OK)
         # The retry restarts the 24h count, even if it fails for another reason
-        self.assertEqual(self.estado(now=NOW + timedelta(hours=25)), "expirado")
-        self.assertEqual(self.estado(now=NOW + timedelta(hours=48)), "ok")
+        self.assertEqual(self.estado(now=NOW + timedelta(hours=25)), main.LoginState.EXPIRED)
+        self.assertEqual(self.estado(now=NOW + timedelta(hours=48)), main.LoginState.OK)
 
     def test_valid_cookie_clears_the_pause(self):
         self.estado()
         self.expire()
         main.marcar_login_valido(self.conn, self.cursor, COOKIE)
-        self.assertEqual(self.estado(now=NOW + timedelta(hours=2)), "ok")
+        self.assertEqual(self.estado(now=NOW + timedelta(hours=2)), main.LoginState.OK)
 
     def test_new_cookie_resumes_search(self):
         self.estado()
         self.expire()
-        self.assertEqual(self.estado(now=NOW + timedelta(minutes=5), cookie="new-cookie"), "ok")
+        self.assertEqual(self.estado(now=NOW + timedelta(minutes=5), cookie="new-cookie"), main.LoginState.OK)
         # The old cookie's state is gone, so the new one is not paused
         self.assertEqual(self.cursor.execute("SELECT COUNT(*) FROM linkedin_session").fetchone()[0], 1)
 
@@ -560,43 +560,52 @@ class EstadoLoginStoreTest(unittest.TestCase):
         main.marcar_login_expirado(self.db, cookie, self.erros, agora=now)
 
     def test_first_search_is_ok(self):
-        self.assertEqual(self.estado(), "ok")
+        self.assertEqual(self.estado(), main.LoginState.OK)
 
     def test_waits_inside_interval(self):
         self.estado()
-        self.assertEqual(self.estado(now=NOW + timedelta(minutes=30)), "espera")
+        self.assertEqual(self.estado(now=NOW + timedelta(minutes=30)), main.LoginState.WAIT)
 
     def test_ok_after_interval_with_slack(self):
         self.estado()
-        self.assertEqual(self.estado(now=NOW + timedelta(minutes=55)), "ok")
+        self.assertEqual(self.estado(now=NOW + timedelta(minutes=55)), main.LoginState.OK)
 
     def test_expiry_alerts_once_then_pauses(self):
         self.estado()
         self.expire()
         self.assertEqual(self.erros, [main.AVISO_COOKIE_LINKEDIN])
-        self.assertEqual(self.estado(now=NOW + timedelta(hours=2)), "expirado")
+        self.assertEqual(self.estado(now=NOW + timedelta(hours=2)), main.LoginState.EXPIRED)
         self.assertEqual(self.erros, [main.AVISO_COOKIE_LINKEDIN])
 
     def test_retries_once_after_a_day(self):
         self.estado()
         self.expire()
-        self.assertEqual(self.estado(now=NOW + timedelta(hours=24)), "ok")
+        self.assertEqual(self.estado(now=NOW + timedelta(hours=24)), main.LoginState.OK)
         # The retry restarts the 24h count, even if it fails for another reason
-        self.assertEqual(self.estado(now=NOW + timedelta(hours=25)), "expirado")
-        self.assertEqual(self.estado(now=NOW + timedelta(hours=48)), "ok")
+        self.assertEqual(self.estado(now=NOW + timedelta(hours=25)), main.LoginState.EXPIRED)
+        self.assertEqual(self.estado(now=NOW + timedelta(hours=48)), main.LoginState.OK)
 
     def test_valid_cookie_clears_the_pause(self):
         self.estado()
         self.expire()
         main.marcar_login_valido(self.db, COOKIE)
-        self.assertEqual(self.estado(now=NOW + timedelta(hours=2)), "ok")
+        self.assertEqual(self.estado(now=NOW + timedelta(hours=2)), main.LoginState.OK)
 
     def test_new_cookie_resumes_search(self):
         self.estado()
         self.expire()
-        self.assertEqual(self.estado(now=NOW + timedelta(minutes=5), cookie="new-cookie"), "ok")
+        self.assertEqual(self.estado(now=NOW + timedelta(minutes=5), cookie="new-cookie"), main.LoginState.OK)
         # The old cookie's state is gone, so the new one is not paused
         self.assertEqual(self.db.count(Collection.LINKEDIN_SESSIONS), 1)
+
+    def test_login_state_is_an_enum_not_a_string(self):
+        states = [self.estado(), self.estado(now=NOW + timedelta(minutes=30))]
+        self.expire()
+        states.append(self.estado(now=NOW + timedelta(hours=2)))
+        self.assertEqual(states, [main.LoginState.OK, main.LoginState.WAIT, main.LoginState.EXPIRED])
+        for state in states:
+            self.assertIsInstance(state, main.LoginState)
+            self.assertNotIsInstance(state, str)
 
     def test_db_keeps_only_a_hash_of_the_cookie(self):
         with mock.patch.object(self.db, "save_linkedin_session", wraps=self.db.save_linkedin_session) as save:
@@ -608,13 +617,13 @@ class EstadoLoginStoreTest(unittest.TestCase):
 
     def test_expired_without_reminder_retries(self):
         self.db.save_linkedin_session(main._hash_cookie(COOKIE), expired_at=NOW)
-        self.assertEqual(self.estado(), "ok")
+        self.assertEqual(self.estado(), main.LoginState.OK)
 
     def test_reminder_limit(self):
         self.expire()
         limit = NOW + timedelta(hours=24) - timedelta(minutes=main.FOLGA_INTERVALO_BRAVE_MIN)
-        self.assertEqual(self.estado(now=limit), "ok")
-        self.assertEqual(self.estado(now=limit - timedelta(seconds=1)), "expirado")
+        self.assertEqual(self.estado(now=limit), main.LoginState.OK)
+        self.assertEqual(self.estado(now=limit - timedelta(seconds=1)), main.LoginState.EXPIRED)
 
 
 class BuscarPostsComLoginStoreTest(unittest.TestCase):

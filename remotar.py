@@ -12,7 +12,7 @@ from datetime import datetime, timedelta
 import requests
 
 from http_proxy import scraper_proxies
-from store import Source, Store
+from store import UNKNOWN_COMPANY, Source, Store
 
 API_URL = "https://api.remotar.com.br/jobs"
 SITE_URL = "https://remotar.com.br"
@@ -64,7 +64,7 @@ def parse_job(job: dict) -> dict:
         "link": f"{SITE_URL}/job/{job['id']}",
         "title": (job.get("title") or "").strip() or "Título Indisponível",
         "company": (job.get("company") or {}).get("name") or job.get("companyDisplayName")
-                   or "Empresa não informada",
+                   or UNKNOWN_COMPANY,
         "workplace": job.get("type") or "",
         "location": location,
         "salary": _salary(job),

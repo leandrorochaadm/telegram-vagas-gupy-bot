@@ -145,6 +145,15 @@ class SearchDeadlineTest(unittest.TestCase):
         self.assertEqual(self.state("python"), "main.py --source gupy --defer-unreachable")
         self.assertEqual(self.state("output"), "unreachable=true")
 
+    def test_store_failure_stays_red_and_marks_the_group_as_already_alerted(self):
+        for defer in (True, False):
+            with self.subTest(defer=defer):
+                result = self.run_step(elapsed=60, exit_code=main.EXIT_STORE_FAILED, defer=defer)
+                self.assertEqual(result.returncode, main.EXIT_STORE_FAILED, result.stderr)
+                self.assertIn("store_failed=true", self.state("output"))
+        note = step_block("buscar-vagas", "Anotar busca interrompida")
+        self.assertIn("steps.run.outputs.store_failed != 'true'", note)
+
     def test_other_failures_still_fail_the_step_in_the_first_round(self):
         result = self.run_step(elapsed=60, exit_code=1, defer=True)
         self.assertEqual(result.returncode, 1)
@@ -359,7 +368,8 @@ class CentralDatabaseWorkflowTest(unittest.TestCase):
     def test_interrupted_search_is_noted_even_when_it_never_started(self):
         block = step_block("buscar-vagas", "Anotar busca interrompida")
         conditions = [line.strip() for line in block.splitlines() if line.strip().startswith("if:")]
-        self.assertEqual(conditions, ["if: always() && steps.run.outcome != 'success'"])
+        self.assertEqual(conditions, ["if: always() && steps.run.outcome != 'success' "
+                                      "&& steps.run.outputs.store_failed != 'true'"])
         self.assertEqual(step_names("buscar-vagas")[-1], "Anotar busca interrompida")
 
     def test_jobs_and_alerts_are_sent_whatever_happened_before(self):

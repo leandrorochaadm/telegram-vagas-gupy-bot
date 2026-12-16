@@ -24,6 +24,9 @@ MSG_LOGIN_REFUSED = "o login do bot no banco de vagas foi recusado"
 MSG_REJECTED = "o banco de vagas recusou um pedido"
 MSG_MISSING_CONFIG = "faltam os dados de acesso ao banco de vagas"
 
+# Company of a job whose site does not name it
+UNKNOWN_COMPANY = "Empresa não informada"
+
 _RECORDS_PATH = "/api/collections/{collection}/records"
 _AUTH_PATH = "/api/collections/{collection}/auth-with-password"
 _NOT_UNIQUE_CODE = "validation_not_unique"

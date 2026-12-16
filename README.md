@@ -247,7 +247,7 @@ FILTROS_LINKEDIN = [
 | `f_WT` | Modalidade | `"2"` = remoto · `"1"` = presencial · `"3"` = híbrido |
 | `f_TPR` | Período de publicação | `"r86400"` = 24h · `"r259200"` = 3 dias · `"r604800"` = 7 dias |
 
-Filtro com `"diaria": "chave"` roda só até dar certo **uma vez por dia** (dia de Brasília). Se o LinkedIn recusar, tenta de novo na rodada seguinte. Mobile e back-end usam isso, porque só alimentam a análise semanal e menos buscas geram menos bloqueios (429). A data da última busca fica na coleção `brave_searches` do PocketBase.
+Filtro com `"diaria": "chave"` roda só até dar certo **uma vez por dia** (dia de Brasília). Se o LinkedIn recusar, tenta de novo na rodada seguinte. Mobile e back-end usam isso, porque só alimentam a análise semanal e menos buscas geram menos bloqueios (429). A data da última busca fica na coleção `brave_searches` do PocketBase. O código fica em `linkedin_jobs.py`; o `main.py` só passa as configurações.
 
 ---
 
@@ -338,7 +338,7 @@ FILTROS_INHIRE = [
 | `termo` | Termo buscado no título da vaga (palavra inteira) | qualquer string |
 | `grupo` | No lugar de `termo`: aceita o título que o `job_track.py` põe nesse grupo (todas as grafias de back-end) | `job_track.Track.BACKEND` (ou outro grupo) |
 
-Só entram vagas remotas da InHire.
+Só entram vagas remotas da InHire. O código fica em `inhire.py` (vagas) e `inhire_discovery.py` (empresas); o `main.py` só passa as configurações.
 
 > Para incluir uma empresa na mão: crie um registro na coleção `inhire_tenants` pelo painel do PocketBase (`/_/`, local ou pelo túnel SSH), com `slug` = subdomínio de `empresa.inhire.app`.
 
@@ -377,6 +377,8 @@ FILTROS_SOLIDES = [
 |---|---|---|
 | `title` | Termo de busca no título | qualquer string |
 | `take` | Vagas por página | inteiro (máx. recomendado: 14) |
+
+O código fica em `solides.py`; o `main.py` só passa as configurações.
 
 ---
 
@@ -418,7 +420,7 @@ EMPRESAS_IGNORADAS = [
 
 ## 🤖 Configurando o GitHub Actions
 
-> **Produção na VPS:** o bot também pode rodar na VPS, por um timer do systemd e pelo WARP. Veja [docs/vps.md](docs/vps.md). Nesse modo o GitHub Actions fica só como reserva manual.
+> **Produção na VPS:** o bot também pode rodar na VPS, por um timer do systemd e pelo WARP. Veja [docs/vps.md](docs/vps.md). Nesse modo o GitHub Actions fica só como reserva manual. Como no workflow, os sites só guardam as vagas na fila e o envio acontece no fim da rodada, sem repetir a mesma vaga achada em dois sites.
 
 O bot roda via GitHub Actions. O agendamento principal é feito por um Cloudflare Worker, e o workflow tem um agendamento de reserva com poucos horários.
 
@@ -462,7 +464,7 @@ Cada site roda num job próprio, todos ao mesmo tempo. Se um site travar ou der 
 1. **Um job por site** (Gupy, LinkedIn, publicações do LinkedIn, InHire, Sólides, Remotar e a busca na web), todos ao mesmo tempo. Cada job só **guarda** as vagas que acha na fila do PocketBase (coleção `queued_jobs`), sem enviar ao grupo; cada job grava direto no banco central. Cada um tem **15 min** contados do início (instalação incluída); quem passar disso é interrompido, mas as vagas que já guardou são enviadas.
 2. **Envio, por último:** **envia todas as vagas da fila** de uma vez e **um aviso só** com os problemas de todos. Roda mesmo quando algum job de busca falhou. O workflow só lê o repositório: não grava nada nele.
 
-Como o envio acontece num lugar só, a mesma vaga achada em dois sites chega uma vez só ao grupo (vale a mensagem do site dedicado, que vem antes da web). Vaga que o Telegram recusar fica na fila e é enviada na próxima execução. Job que falha antes de rodar o bot (ex.: instalação quebrada) não manda aviso próprio, só aparece vermelho no GitHub.
+Como o envio acontece num lugar só, a mesma vaga achada em dois sites chega uma vez só ao grupo (vale a mensagem do site dedicado, que vem antes da web). Vaga que o Telegram recusar fica na fila e é enviada na próxima execução, a não ser que a cópia de outro site chegue na mesma rodada: aí ela sai da fila. Se o banco falhar num job de busca, o bot avisa o grupo na hora e o job fica vermelho, sem um segundo aviso de busca interrompida. Job que falha antes de rodar o bot (ex.: instalação quebrada) não manda aviso próprio, só aparece vermelho no GitHub.
 
 Para rodar localmente, `python main.py` continua buscando em todos os sites, um depois do outro. Para um site só: `python main.py --source gupy` (opções em `python main.py --help`).
 
@@ -534,7 +536,7 @@ O que entra no aviso:
 - **Login do LinkedIn expirado** (`LINKEDIN_LI_AT`): avisa na hora e de novo a cada 24h, se a nova tentativa também falhar.
 - **Página de publicações do LinkedIn bloqueada ou diferente do esperado** (busca com login): quando o LinkedIn recusa a página ou ela não mostra nem publicações nem "nenhum resultado". Assim uma mudança no site não passa por "dia sem publicações".
 - **Erro inesperado**: a fonte para e as outras continuam rodando.
-- **Vagas que o Telegram não entregou**: não ficam marcadas como enviadas e voltam na próxima execução. Quando o Telegram pede para esperar (limite de 20 mensagens por minuto num grupo), o bot espera e tenta de novo; entre uma vaga e outra ele já espera `PAUSA_ENTRE_VAGAS` segundos.
+- **Vagas que o Telegram não entregou**: não ficam marcadas como enviadas e voltam na próxima execução (a não ser que a cópia de outro site chegue na mesma rodada). Quando o Telegram pede para esperar (limite de 20 mensagens por minuto num grupo), o bot espera e tenta de novo; entre uma vaga e outra ele já espera `PAUSA_ENTRE_VAGAS` segundos.
 - **beautifulsoup4 não instalado**: O LinkedIn fica desligado.
 - **Banco de vagas fora do ar** (o PocketBase não respondeu ou recusou o login do bot): nenhuma busca é feita e o aviso sai na hora.
 

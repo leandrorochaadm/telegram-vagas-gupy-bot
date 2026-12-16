@@ -71,6 +71,15 @@ Ordem dos passos: `--check-proxy` → fontes (e `--failed` para as que falharam)
 `--fetch-descriptions` (até 10 min, só com o WARP no ar) → `--send-alerts`. Se o passo de descrições falhar ou
 estourar o tempo, a rodada não fica vermelha.
 
+As fontes só guardam as vagas na fila do banco; quem envia é o `--send-jobs`, depois que todas terminam. Assim a
+mesma vaga achada em dois sites chega uma vez só ao grupo.
+
+Se o `--send-jobs` falhar ou passar de 15 min, a rodada segue até o `--send-alerts` e termina com erro, o que dispara
+o aviso do `vagas-bot-failed.service`.
+
+Se o `--check-proxy` falhar por outro motivo que não o WARP (ex.: banco fora do ar ou token ausente), nenhuma fonte
+roda e a rodada termina com erro, o que dispara o aviso do `vagas-bot-failed.service`.
+
 ## Rodar à mão (antes do `enable`)
 
 ```bash

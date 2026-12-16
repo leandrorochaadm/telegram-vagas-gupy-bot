@@ -1,4 +1,4 @@
-"""Unit tests for the Solides scraper (Next.js page parsing + filtering pipeline).
+"""Unit tests for the Solides scraper in solides.py (Next.js page parsing + filtering pipeline).
 
 Run: python -m unittest discover -s tests -v
 """
@@ -7,13 +7,14 @@ import os
 import sqlite3
 import sys
 import unittest
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import main  # noqa: E402
+import solides  # noqa: E402
 from fake_store import FakeStore  # noqa: E402
 from store import Source  # noqa: E402
 
@@ -65,25 +66,25 @@ class FlightParsingTest(unittest.TestCase):
 
     def test_flight_joins_push_chunks_and_skips_bootstrap(self):
         flight = '0:{"a":1}\n1:"b"\n'
-        self.assertEqual(main._solides_flight(next_html(flight, parts=3)), flight)
+        self.assertEqual(solides.parse_flight(next_html(flight, parts=3)), flight)
 
     def test_flight_ignores_invalid_json_chunk(self):
         page = '<script>self.__next_f.push([1,"ok"])</script><script>self.__next_f.push([1,oops])</script>'
-        self.assertEqual(main._solides_flight(page), "ok")
+        self.assertEqual(solides.parse_flight(page), "ok")
 
     def test_texts_uses_byte_length_for_multibyte_content(self):
         text = "<p>Programação ção ção</p>"
         flight = '0:{"x":1}\n' + text_row("1e", text) + '2:"after"\n'
-        self.assertEqual(main._solides_textos(flight), {"1e": text})
+        self.assertEqual(solides.parse_texts(flight), {"1e": text})
 
     def test_texts_handles_row_glued_to_text_ending_in_hex_char(self):
         # Text rows have no newline, so the next id follows right after "...a"
         flight = text_row("1f", "texto termina em a") + text_row("20", "segundo") + '3:"x"\n'
-        self.assertEqual(main._solides_textos(flight), {"1f": "texto termina em a", "20": "segundo"})
+        self.assertEqual(solides.parse_texts(flight), {"1f": "texto termina em a", "20": "segundo"})
 
     def test_texts_skips_rows_with_empty_id_and_non_row_lines(self):
         flight = ':HL["/font.woff2","font"]\n' + "garbage line\n" + text_row("21", "desc") + '4:"x"\n'
-        self.assertEqual(main._solides_textos(flight), {"21": "desc"})
+        self.assertEqual(solides.parse_texts(flight), {"21": "desc"})
 
 
 class SolidesPageTest(unittest.TestCase):
@@ -99,7 +100,7 @@ class SolidesPageTest(unittest.TestCase):
     def test_page_returns_jobs_total_pages_and_texts(self):
         flight = text_row("1e", "<p>Dart</p>") + initial_data_row([make_vaga(description="$1e")], total_pages=3)
         with mock.patch.object(main.requests, "get", return_value=self._response(200, next_html(flight))) as get:
-            vagas, total, textos = main._solides_pagina("remoto/flutter", 2, {})
+            vagas, total, textos = solides.fetch_page("remoto/flutter", 2, {}, retry_pause=main.PAUSA_NOVA_TENTATIVA_SOLIDES)
 
         self.assertEqual(get.call_args.args[0], "https://vagas.solides.com.br/vagas/remoto/flutter")
         self.assertEqual(get.call_args.kwargs["params"], {"page": 2})
@@ -109,28 +110,28 @@ class SolidesPageTest(unittest.TestCase):
 
     def test_page_raises_on_http_error(self):
         with mock.patch.object(main.requests, "get", return_value=self._response(403)):
-            with self.assertRaisesRegex(main.FalhaFonte, r"o site recusou a busca \(403\)"):
-                main._solides_pagina("remoto/flutter", 1, {})
+            with self.assertRaisesRegex(solides.SourceError, r"o site recusou a busca \(403\)"):
+                solides.fetch_page("remoto/flutter", 1, {}, retry_pause=main.PAUSA_NOVA_TENTATIVA_SOLIDES)
 
     def test_page_raises_when_layout_has_no_initial_data(self):
         with mock.patch.object(main.requests, "get", return_value=self._response(200, next_html('0:{"x":1}\n'))):
-            with self.assertRaisesRegex(main.FalhaFonte, "mudou de formato"):
-                main._solides_pagina("remoto/flutter", 1, {})
+            with self.assertRaisesRegex(solides.SourceError, "mudou de formato"):
+                solides.fetch_page("remoto/flutter", 1, {}, retry_pause=main.PAUSA_NOVA_TENTATIVA_SOLIDES)
 
     BLOCK_PAGE = "<html><head><title> Just a moment... </title></head><body>MARCADOR-DO-CORPO</body></html>"
 
     def _diagnostic_lines(self, text):
         with mock.patch.object(main.requests, "get", return_value=self._response(200, text)):
             with mock.patch("builtins.print") as printed:
-                with self.assertRaises(main.FalhaFonte):
-                    main._solides_pagina("remoto/flutter", 1, {})
+                with self.assertRaises(solides.SourceError):
+                    solides.fetch_page("remoto/flutter", 1, {}, retry_pause=main.PAUSA_NOVA_TENTATIVA_SOLIDES)
         return [" ".join(str(a) for a in c.args) for c in printed.call_args_list]
 
     def test_page_retries_once_when_initial_data_is_missing(self):
         flight = text_row("1e", "<p>Dart</p>") + initial_data_row([make_vaga(description="$1e")], total_pages=3)
         responses = [self._response(200, self.BLOCK_PAGE), self._response(200, next_html(flight))]
         with mock.patch.object(main.requests, "get", side_effect=responses) as get:
-            vagas, total, textos = main._solides_pagina("remoto/flutter", 2, {})
+            vagas, total, textos = solides.fetch_page("remoto/flutter", 2, {}, retry_pause=main.PAUSA_NOVA_TENTATIVA_SOLIDES)
 
         self.assertEqual(get.call_count, 2)
         self.assertEqual(get.call_args_list[0].kwargs["params"], get.call_args_list[1].kwargs["params"])
@@ -142,15 +143,15 @@ class SolidesPageTest(unittest.TestCase):
     def test_page_sleeps_once_and_requests_twice_when_initial_data_never_arrives(self):
         with mock.patch.object(main.requests, "get", return_value=self._response(200, self.BLOCK_PAGE)) as get:
             with mock.patch("builtins.print"):
-                with self.assertRaisesRegex(main.FalhaFonte, "mudou de formato"):
-                    main._solides_pagina("remoto/flutter", 1, {})
+                with self.assertRaisesRegex(solides.SourceError, "mudou de formato"):
+                    solides.fetch_page("remoto/flutter", 1, {}, retry_pause=main.PAUSA_NOVA_TENTATIVA_SOLIDES)
         self.assertEqual(get.call_count, 2)
         self.sleep.assert_called_once_with(main.PAUSA_NOVA_TENTATIVA_SOLIDES)
 
     def test_page_with_initial_data_does_not_retry_or_sleep(self):
         flight = initial_data_row([make_vaga()], total_pages=1)
         with mock.patch.object(main.requests, "get", return_value=self._response(200, next_html(flight))) as get:
-            main._solides_pagina("remoto/flutter", 1, {})
+            solides.fetch_page("remoto/flutter", 1, {}, retry_pause=main.PAUSA_NOVA_TENTATIVA_SOLIDES)
         self.assertEqual(get.call_count, 1)
         self.sleep.assert_not_called()
 
@@ -159,8 +160,8 @@ class SolidesPageTest(unittest.TestCase):
             with self.subTest(status=status):
                 self.sleep.reset_mock()
                 with mock.patch.object(main.requests, "get", return_value=self._response(status)) as get:
-                    with self.assertRaisesRegex(main.FalhaFonte, rf"o site recusou a busca \({status}\)"):
-                        main._solides_pagina("remoto/flutter", 1, {})
+                    with self.assertRaisesRegex(solides.SourceError, rf"o site recusou a busca \({status}\)"):
+                        solides.fetch_page("remoto/flutter", 1, {}, retry_pause=main.PAUSA_NOVA_TENTATIVA_SOLIDES)
                 self.assertEqual(get.call_count, 1)
                 self.sleep.assert_not_called()
 
@@ -184,8 +185,8 @@ class SolidesPageTest(unittest.TestCase):
         responses = [self._response(200, self.BLOCK_PAGE), self._response(403)]
         with mock.patch.object(main.requests, "get", side_effect=responses) as get:
             with mock.patch("builtins.print") as printed:
-                with self.assertRaisesRegex(main.FalhaFonte, r"o site recusou a busca \(403\)"):
-                    main._solides_pagina("remoto/flutter", 1, {})
+                with self.assertRaisesRegex(solides.SourceError, r"o site recusou a busca \(403\)"):
+                    solides.fetch_page("remoto/flutter", 1, {}, retry_pause=main.PAUSA_NOVA_TENTATIVA_SOLIDES)
         self.assertEqual(get.call_count, 2)
         self.sleep.assert_called_once_with(main.PAUSA_NOVA_TENTATIVA_SOLIDES)
         printed.assert_not_called()
@@ -193,7 +194,7 @@ class SolidesPageTest(unittest.TestCase):
     def test_page_network_error_is_not_retried(self):
         with mock.patch.object(main.requests, "get", side_effect=main.requests.Timeout()) as get:
             with self.assertRaises(main.requests.RequestException):
-                main._solides_pagina("remoto/flutter", 1, {})
+                solides.fetch_page("remoto/flutter", 1, {}, retry_pause=main.PAUSA_NOVA_TENTATIVA_SOLIDES)
         self.assertEqual(get.call_count, 1)
         self.sleep.assert_not_called()
 
@@ -226,7 +227,7 @@ class BuscarVagasSolidesTest(unittest.TestCase):
 
     def run_with_pages(self, *pages):
         """Each page is (vagas, total_pages, textos) or an Exception to raise."""
-        with mock.patch.object(main, "_solides_pagina", side_effect=list(pages)) as pagina:
+        with mock.patch.object(solides, "fetch_page", side_effect=list(pages)) as pagina:
             main.buscar_vagas_solides(self.conn, self.cursor)
         return pagina
 
@@ -297,11 +298,20 @@ class BuscarVagasSolidesTest(unittest.TestCase):
         self.assertEqual(pagina.call_count, 1)
 
     def test_page_error_stops_search_without_raising(self):
-        pagina = self.run_with_pages(main.FalhaFonte("o site recusou a busca (403)"))
+        pagina = self.run_with_pages(solides.SourceError("o site recusou a busca (403)"))
         self.assertEqual(pagina.call_count, 1)
         self.assertEqual(self.saved_links(), [])
         self.assertEqual(self.sent, [])
         self.assertEqual(main._avisos, [("SOLIDES", "FLUTTER · REMOTO: o site recusou a busca (403).")])
+
+
+class UtcServerClock(datetime):
+    """01:00 UTC on 21/10, still 22:00 of 20/10 in Brasília. A naive now() is the UTC server's clock."""
+
+    @classmethod
+    def now(cls, tz=None):
+        instant = datetime(2026, 10, 21, 1, tzinfo=timezone.utc)
+        return instant.astimezone(tz) if tz else instant.replace(tzinfo=None)
 
 
 class BuscarVagasSolidesStoreTest(unittest.TestCase):
@@ -326,7 +336,7 @@ class BuscarVagasSolidesStoreTest(unittest.TestCase):
 
     def run_with_pages(self, *pages):
         """Each page is (vagas, total_pages, textos) or an Exception to raise."""
-        with mock.patch.object(main, "_solides_pagina", side_effect=list(pages)) as pagina:
+        with mock.patch.object(solides, "fetch_page", side_effect=list(pages)) as pagina:
             main.buscar_vagas_solides(self.db)
         return pagina
 
@@ -365,6 +375,17 @@ class BuscarVagasSolidesStoreTest(unittest.TestCase):
         self.run_with_pages(([make_vaga()], 1, {}))
         self.assertEqual(self.sent, [])
 
+    def test_job_age_follows_brasilia_time(self):
+        # 19 days and 22h old in Brasília; a UTC clock would call it more than 20 days old
+        with mock.patch.object(solides, "datetime", UtcServerClock):
+            self.run_with_pages(([make_vaga(createdAt="2026-10-01")], 1, {}))
+        self.assertEqual(len(self.sent), 1)
+
+    def test_job_older_than_limit_in_brasilia_is_skipped(self):
+        with mock.patch.object(solides, "datetime", UtcServerClock):
+            self.run_with_pages(([make_vaga(createdAt="2026-09-30")], 1, {}))
+        self.assertEqual(self.sent, [])
+
     def test_skips_job_without_slug_or_id(self):
         self.run_with_pages(([make_vaga(slug=None), make_vaga(id=None)], 1, {}))
         self.assertEqual(self.sent, [])
@@ -397,7 +418,7 @@ class BuscarVagasSolidesStoreTest(unittest.TestCase):
         self.assertEqual(pagina.call_count, 1)
 
     def test_page_error_stops_search_without_raising(self):
-        pagina = self.run_with_pages(main.FalhaFonte("o site recusou a busca (403)"))
+        pagina = self.run_with_pages(solides.SourceError("o site recusou a busca (403)"))
         self.assertEqual(pagina.call_count, 1)
         self.assertEqual(self.saved_links(), [])
         self.assertEqual(self.sent, [])

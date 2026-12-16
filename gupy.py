@@ -9,7 +9,7 @@ from datetime import datetime, timedelta
 import requests
 
 from http_proxy import scraper_proxies
-from store import Source, Store
+from store import UNKNOWN_COMPANY, Source, Store
 
 API_URL = "https://portal.gupy.io/api/job-search/jobs"
 SITE_URL = "https://portal.gupy.io"
@@ -49,7 +49,7 @@ def build_message(filter_name: str, job: dict, published: datetime | None) -> st
     return (
         f"🟣 <b>GUPY — {filter_name}</b>\n\n"
         f"💼 <b>Vaga:</b> {esc(job.get('name', 'Título Indisponível'))}\n"
-        f"🏢 <b>Empresa:</b> {esc(job.get('careerPageName', 'Empresa não informada'))}\n"
+        f"🏢 <b>Empresa:</b> {esc(job.get('careerPageName', UNKNOWN_COMPANY))}\n"
         f"📍 <b>Local:</b> {esc(place)}\n"
         f"💻 <b>Modelo:</b> {workplace}\n"
         f"📄 <b>Tipo:</b> {job_type}\n"
@@ -115,7 +115,7 @@ def search_jobs(db: Store, *, filters: list[dict], max_age_days: int, user_agent
                         break
 
                     title = job.get("name", "Título Indisponível")
-                    company = job.get("careerPageName", "Empresa não informada")
+                    company = job.get("careerPageName", UNKNOWN_COMPANY)
                     blocked, reason = check(title, company)
                     if blocked:
                         print(f"   {reason}")

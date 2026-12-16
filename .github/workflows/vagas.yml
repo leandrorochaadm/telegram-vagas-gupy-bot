@@ -162,12 +162,14 @@ jobs:
         # after the run. Jobs are queued in the database as they are
         # found: a search cut short still has the ones it found sent.
         # Exit 75 (only with DEFER_UNREACHABLE): this runner did not reach the database.
+        # Exit 69: the database failed and the bot already alerted the group itself.
         run: |
           remaining=$(( JOB_START + 14 * 60 - $(date +%s) ))
           [ "$remaining" -gt 0 ] || { echo "No time left after setup"; exit 1; }
           status=0
           timeout "$remaining" python main.py --source ${{ matrix.source }} ${DEFER_UNREACHABLE:+--defer-unreachable} || status=$?
           if [ "$status" -eq 75 ]; then echo "unreachable=true" >> "$GITHUB_OUTPUT"; exit 0; fi
+          if [ "$status" -eq 69 ]; then echo "store_failed=true" >> "$GITHUB_OUTPUT"; fi
           exit "$status"
 
       # planejar-repeticao looks for this step by name to pick the sources to run again
@@ -175,9 +177,10 @@ jobs:
         if: steps.run.outputs.unreachable == 'true'
         run: echo "This runner did not reach the database; another runner will search ${{ matrix.source }}"
 
-      # Hung (timeout), crashed or never started (setup failed): the final alert says this site stopped early
+      # Hung (timeout), crashed or never started (setup failed): the final alert says this site stopped early.
+      # Not when the database failed: the bot already alerted, and this step would send a second message.
       - name: Anotar busca interrompida
-        if: always() && steps.run.outcome != 'success'
+        if: always() && steps.run.outcome != 'success' && steps.run.outputs.store_failed != 'true'
         env:
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           CHAT_ID_GRUPO: ${{ secrets.CHAT_ID_GRUPO }}

@@ -4,29 +4,30 @@ import re
 import sys
 import hashlib
 import html
-import json
 import time
 import requests
-import unicodedata
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
-from zoneinfo import ZoneInfo
+from enum import Enum, auto
 
 import gupy
 from env_file import load_env_file
-from http_proxy import scraper_proxies, warp_is_on
-import inhire_discovery
+from http_proxy import warp_is_on
+import inhire
 import job_track
 import job_details  # module import, so tests can patch main.job_details.fetch_details
+import linkedin_jobs
 import linkedin_login
 import linkedin_posts
 import programathor
 import remotar
+import solides
 import web_search
-from store import DescriptionStatus, Source, Store, StoreError, StoreFailure, from_env
+from source_errors import describe_failure
+from store import UNKNOWN_COMPANY, DescriptionStatus, Source, Store, StoreError, StoreFailure, from_env
 
 try:
-    from bs4 import BeautifulSoup
+    from bs4 import BeautifulSoup  # noqa: F401 (availability check)
     BS4_DISPONIVEL = True
 except ImportError:
     BS4_DISPONIVEL = False
@@ -94,8 +95,6 @@ FILTROS_PROGRAMATHOR = [
     {"nome": "MOBILE · SWIFT · REMOTO",  "termo": "swift",   "local_filtro": "remoto"},
     # Não existe /jobs-backend nem /jobs-back-end no ProgramaThor (404): sem busca de back-end
 ]
-
-BRASILIA = ZoneInfo("America/Sao_Paulo")
 
 # LinkedIn (API guest): keywords + localização + filtros de data e modalidade.
 # f_WT=2 → remoto | f_TPR=r259200 → últimos 3 dias
@@ -365,7 +364,8 @@ def enviar_telegram(mensagem):
         try:
             r = requests.post(f"https://api.telegram.org/bot{TOKEN}/sendMessage", json=payload, timeout=10)
         except Exception as e:
-            print(f"❌ Erro Telegram: {e}")
+            # Only the type: the exception text carries the URL, which contains the bot token
+            print(f"❌ Erro Telegram: {type(e).__name__}")
             return False
         if r.status_code == 200:
             return True
@@ -420,12 +420,46 @@ def send_queued_jobs(db: Store):
 
     A job that does not reach the group stays queued for the next run.
     """
+    left = []
     for job in db.queued_jobs():
+        failures = len(_falhas_envio)
         if not db.is_known(job.link):
             # Also skips the same job already sent from another site in this step
             registrar_e_enviar(db, job.link, job.title, job.company, job.published, job.message, job.source)
         if db.is_known(job.link):
             db.delete_queued(job.id)
+        else:
+            left.append((job, len(_falhas_envio) > failures))
+    _drop_delivered_copies(db, left)
+
+def _drop_delivered_copies(db: Store, left: list) -> None:
+    """Close the jobs still queued whose copy went out later in this step, or the next run sends them again.
+
+    `left` holds (job, refused) pairs; a refused copy that did arrive is not reported as missing.
+    """
+    for job, refused in left:
+        if _session_key(job.link, job.title, job.company) not in _enviados_sessao:
+            continue
+        if refused:
+            _falhas_envio.remove(_failure_label(job.title, job.source))
+        try:
+            db.mark_sent(job.link, job.published, job.title)
+        except StoreError:
+            # A job that was not refused already has its own alert
+            if refused:
+                anotar_avisos(Source.BOT, [ALERT_DUPLICATE_NOT_SAVED.format(title=job.title[:60])])
+        else:
+            db.delete_queued(job.id)
+
+def _session_key(link: str, title: str, company: str) -> str:
+    """Key that tells whether this job already went out in this run."""
+    # Without a company, equal titles are usually different jobs: only the link identifies them
+    if (company or "").strip() in ("", UNKNOWN_COMPANY):
+        return link
+    return _chave_sessao(title, company)
+
+def _failure_label(title: str, source: Source) -> str:
+    return f"{title[:60]} ({source.label})"
 
 def guardar_descricao_pendente(db: Store, link, titulo, empresa, data_f, fonte: Source) -> None:
     """Create the description record of a sent job (a LinkedIn post is born saved with its own text)."""
@@ -529,7 +563,7 @@ def registrar_e_enviar(db: Store, link, titulo, empresa, data_f, mensagem, fonte
     if _queue_jobs:
         queue_job(db, link, titulo, empresa, data_f, mensagem, fonte)
         return
-    chave = _chave_sessao(titulo, empresa)
+    chave = _session_key(link, titulo, empresa)
     if chave in _enviados_sessao:
         print(f"   🔁 Duplicata (sessão): {titulo[:50]}")
         # Mark this source's link as seen too: otherwise, on the next run, this
@@ -539,9 +573,10 @@ def registrar_e_enviar(db: Store, link, titulo, empresa, data_f, mensagem, fonte
         except StoreError:
             anotar_avisos(Source.BOT, [ALERT_DUPLICATE_NOT_SAVED.format(title=titulo[:60])])
         return
-    _enviados_sessao.add(chave)
     # Só marca como enviada se chegou: senão a vaga se perderia sem ninguém ver
     if enviar_telegram(mensagem):
+        # Only a delivered job blocks its copies: after a failure, another source may still send it
+        _enviados_sessao.add(chave)
         # The job already went out: a database failure must not stop the run
         try:
             db.mark_sent(link, data_f, titulo)
@@ -554,7 +589,7 @@ def registrar_e_enviar(db: Store, link, titulo, empresa, data_f, mensagem, fonte
             except StoreError:
                 anotar_avisos(Source.BOT, [ALERT_DESCRIPTION_NOT_QUEUED.format(title=titulo[:60])])
     else:
-        _falhas_envio.append(f"{titulo[:60]} ({fonte.label})")
+        _falhas_envio.append(_failure_label(titulo, fonte))
     time.sleep(PAUSA_ENTRE_VAGAS)
 
 def resumir_lista(itens):
@@ -583,17 +618,6 @@ def varrer_com_aviso(fonte: Source, varrer, db: Store):
         print(f"   ❌ Varredura {fonte.label} interrompida: {e}")
         erros.append(f"A varredura parou no meio por um erro inesperado: {e}")
     anotar_avisos(fonte, erros)
-
-class FalhaFonte(RuntimeError):
-    """Falha de uma fonte já descrita numa frase curta, pronta para o aviso."""
-
-def descrever_falha(filtro, e):
-    """Frase curta para o aviso quando a busca de um filtro falha com exceção."""
-    if isinstance(e, requests.RequestException):
-        return f"{filtro}: o site não respondeu."
-    if isinstance(e, FalhaFonte):
-        return f"{filtro}: {e}."
-    return f"{filtro}: erro ao ler as vagas ({e})."
 
 def montar_aviso(avisos: list[tuple[Source, str]]):
     """Uma mensagem com os problemas agrupados por fonte; repetidos viram "(3x)"."""
@@ -658,14 +682,6 @@ def brave_due(db: Store, source: Source, interval_min, now=None):
     db.set_brave_searched_at(source.api_value, now)
     return True
 
-def _titulo_do_filtro_inhire(filtro):
-    """Title test of an Inhire filter: the track's rule ("grupo") or one whole-word term ("termo")."""
-    grupo = filtro.get('grupo')
-    if grupo is not None:
-        return lambda titulo: job_track.track_of(titulo) is grupo
-    padrao = job_track.whole_words([filtro['termo']])
-    return lambda titulo: padrao.search(titulo.lower()) is not None
-
 def filtros_basicos(titulo, empresa=None):
     """Retorna (bloqueada, motivo) com os filtros de perfil."""
     if not titulo_relevante(titulo):
@@ -721,117 +737,23 @@ def buscar_vagas_linkedin(db):
     print("\n🔷 LINKEDIN — iniciando varredura...")
     varrer_com_aviso(Source.LINKEDIN, _varrer_linkedin, db)
 
-def _linkedin_get(url: str, params: dict, headers: dict, pausa_restante: int) -> tuple[requests.Response, int]:
-    """GET on the LinkedIn guest API retrying 429 with growing pauses, within the remaining pause budget."""
-    resp = requests.get(url, params=params, headers=headers, timeout=15, proxies=scraper_proxies(SCRAPER_PROXY))
-    for pausa_padrao in PAUSAS_NOVA_TENTATIVA_LINKEDIN:
-        if resp.status_code != 429:
-            break
-        retry_after = resp.headers.get("Retry-After")
-        if isinstance(retry_after, str) and retry_after.strip().isdecimal():
-            pausa = min(int(retry_after.strip()), max(PAUSAS_NOVA_TENTATIVA_LINKEDIN))
-        else:
-            pausa = pausa_padrao
-        if pausa > pausa_restante:
-            break
-        print(f"   ⏳ LinkedIn pediu uma pausa, nova tentativa em {pausa}s")
-        time.sleep(pausa)
-        pausa_restante -= pausa
-        resp = requests.get(url, params=params, headers=headers, timeout=15, proxies=scraper_proxies(SCRAPER_PROXY))
-    return resp, pausa_restante
-
-def searched_today(db: Store, key: str, now: datetime) -> bool:
-    """True when the daily search `key` already succeeded on the current Brasília day."""
-    # brave_searches is a generic "key -> last search" table
-    last = db.brave_searched_at(key)
-    return last is not None and last.astimezone(BRASILIA).date() == now.astimezone(BRASILIA).date()
-
 def _varrer_linkedin(db, erros):
     if not BS4_DISPONIVEL:
         print("   ⚠️  LinkedIn desativado: instale beautifulsoup4")
         return
-
-    headers = {
-        'User-Agent': USER_AGENT,
-    }
-    url = "https://www.linkedin.com/jobs-guest/jobs/api/seeMoreJobPostings/search"
-
-    pausa_restante = PAUSA_TOTAL_MAXIMA_LINKEDIN
-    for filtro in FILTROS_LINKEDIN:
-        daily_key = filtro.get("diaria")
-        # UTC: the store only takes timezone-aware datetimes
-        now = datetime.now(timezone.utc)
-        if daily_key and searched_today(db, daily_key, now):
-            print(f"\n⏳ {filtro['nome']}: já buscado hoje")
-            continue
-        print(f"\n   🔎 {filtro['nome']}...")
-        failed = False
-        for pagina in range(PAGINAS_LINKEDIN):
-            params = filtro["params"].copy()
-            params["start"] = pagina * 10
-            if pagina > 0:
-                time.sleep(PAUSA_ENTRE_PAGINAS_LINKEDIN)
-            try:
-                resp, pausa_restante = _linkedin_get(url, params, headers, pausa_restante)
-                if resp.status_code != 200:
-                    print(f"   🛑 HTTP {resp.status_code}")
-                    erros.append(f"{filtro['nome']}: o LinkedIn recusou a busca ({resp.status_code}).")
-                    failed = True
-                    break
-
-                soup  = BeautifulSoup(resp.text, 'html.parser')
-                cards = soup.find_all('div', class_='base-card')
-
-                if not cards:
-                    print("   🔚 Nenhuma vaga ou resposta bloqueada.")
-                    break
-
-                for card in cards:
-                    titulo_el  = card.find(class_=lambda c: c and 'title' in c)
-                    empresa_el = card.find(class_=lambda c: c and 'subtitle' in c)
-                    link_el    = card.find('a', href=True)
-                    data_el    = card.find('time')
-
-                    titulo  = titulo_el.get_text(strip=True)  if titulo_el  else "Título Indisponível"
-                    empresa = empresa_el.get_text(strip=True) if empresa_el else "Empresa não informada"
-                    link    = link_el['href'].split('?')[0]   if link_el    else ''
-
-                    if not link:
-                        continue
-
-                    try:
-                        data_iso = data_el.get('datetime', '') if data_el else ''
-                        data_pub = datetime.strptime(data_iso, "%Y-%m-%d")
-                        data_f   = data_pub.strftime("%d/%m/%Y")
-                        hora_f   = "--:--"
-                    except Exception:
-                        data_f, hora_f = "Sem data", "--:--"
-
-                    bloqueada, motivo = filtros_basicos(titulo, empresa)
-                    if bloqueada:
-                        print(f"   {motivo}")
-                        continue
-
-                    if db.is_known(link):
-                        continue
-
-                    mensagem = (
-                        f"🔷 <b>LINKEDIN — {filtro['nome']}</b>\n\n"
-                        f"💼 <b>Vaga:</b> {escapar(titulo)}\n"
-                        f"🏢 <b>Empresa:</b> {escapar(empresa)}\n"
-                        f"📅 <b>Data:</b> {data_f}\n\n"
-                        f"🔗 <a href='{escapar(link)}'>Aplicar no LinkedIn</a>"
-                    )
-                    registrar_e_enviar(db, link, titulo, empresa, data_f, mensagem, Source.LINKEDIN)
-
-            except Exception as e:
-                print(f"   ⚠️  Erro: {e}")
-                erros.append(descrever_falha(filtro['nome'], e))
-                failed = True
-                break
-        # Marked only on success: a refused search is tried again in the next round
-        if daily_key and not failed:
-            db.set_brave_searched_at(daily_key, now)
+    linkedin_jobs.search_jobs(
+        db,
+        filters=FILTROS_LINKEDIN,
+        pages=PAGINAS_LINKEDIN,
+        retry_pauses=PAUSAS_NOVA_TENTATIVA_LINKEDIN,
+        page_interval=PAUSA_ENTRE_PAGINAS_LINKEDIN,
+        max_total_pause=PAUSA_TOTAL_MAXIMA_LINKEDIN,
+        user_agent=USER_AGENT,
+        check=filtros_basicos,
+        send=registrar_e_enviar,
+        errors=erros,
+        proxy=SCRAPER_PROXY,
+    )
 
 # --- 6b. LINKEDIN (PUBLICAÇÕES) ---
 
@@ -846,9 +768,9 @@ def buscar_posts_linkedin(db):
 def _varrer_posts_linkedin(db, erros):
     if LINKEDIN_LI_AT:
         estado = estado_login_linkedin(db, LINKEDIN_LI_AT)
-        if estado == "espera":
+        if estado is LoginState.WAIT:
             return
-        if estado == "ok" and _posts_com_login(db, erros):
+        if estado is LoginState.OK and _posts_com_login(db, erros):
             return
     # Sem cookie, com o cookie caído ou sem Playwright: a Brave é a reserva
     if BRAVE_API_KEY and brave_due(db, Source.LINKEDIN_POSTS, INTERVALO_POSTS_LINKEDIN_MIN):
@@ -858,12 +780,17 @@ def _hash_cookie(cookie):
     # Only a fingerprint goes to the database: the cookie is a secret
     return hashlib.sha256(cookie.encode()).hexdigest()[:16]
 
-def estado_login_linkedin(db: Store, cookie, agora=None):
-    """"ok" (pode buscar agora), "espera" (dentro do intervalo) ou "expirado" (pausado).
+class LoginState(Enum):
+    OK = auto()  # may search now
+    WAIT = auto()  # still inside the interval
+    EXPIRED = auto()  # paused until the cookie changes
 
-    Com o cookie caído, devolve "ok" uma vez a cada INTERVALO_LEMBRETE_COOKIE_HORAS
-    para tentar de novo: se falhar, marcar_login_expirado repete o aviso.
-    Um cookie novo (secret trocado) recomeça do zero.
+def estado_login_linkedin(db: Store, cookie, agora=None) -> LoginState:
+    """State of the logged-in search for this cookie.
+
+    With an expired cookie it returns LoginState.OK once every INTERVALO_LEMBRETE_COOKIE_HORAS
+    to try again: if that fails, marcar_login_expirado repeats the alert.
+    A new cookie (changed secret) starts over.
     """
     # UTC: the store only takes timezone-aware datetimes
     agora = agora or datetime.now(timezone.utc)
@@ -876,19 +803,19 @@ def estado_login_linkedin(db: Store, cookie, agora=None):
         lembrete = timedelta(hours=INTERVALO_LEMBRETE_COOKIE_HORAS) - folga
         if sessao.reminded_at and agora - sessao.reminded_at < lembrete:
             print("\n🔒 LinkedIn: cookie de login expirado, busca logada pausada até o secret mudar")
-            return "expirado"
+            return LoginState.EXPIRED
         print(f"\n🔁 LinkedIn: cookie expirado há {INTERVALO_LEMBRETE_COOKIE_HORAS}h, tentando de novo")
         # Saved before searching: a retry that fails for another reason waits another day
         db.save_linkedin_session(chave, searched_at=agora, reminded_at=agora)
-        return "ok"
+        return LoginState.OK
 
     espera = timedelta(minutes=INTERVALO_POSTS_LINKEDIN_LOGIN_MIN) - folga
     if sessao and sessao.searched_at and agora - sessao.searched_at < espera:
         print(f"\n⏳ LinkedIn: busca logada pulada (uma a cada {INTERVALO_POSTS_LINKEDIN_LOGIN_MIN} min)")
-        return "espera"
+        return LoginState.WAIT
     # Saved before searching, like brave_due: a failed search still counts as an access
     db.save_linkedin_session(chave, searched_at=agora)
-    return "ok"
+    return LoginState.OK
 
 def marcar_login_expirado(db: Store, cookie, erros, agora=None):
     agora = agora or datetime.now(timezone.utc)
@@ -926,7 +853,7 @@ def _posts_com_login(db, erros):
             continue
         except Exception as e:
             print(f"   ⚠️  Erro: {e}")
-            erros.append(descrever_falha(filtro['nome'], e))
+            erros.append(describe_failure(filtro['nome'], e))
             continue
         # Only a search that went through proves the cookie is valid again
         marcar_login_valido(db, LINKEDIN_LI_AT)
@@ -943,7 +870,7 @@ def _posts_pela_brave(db, erros):
                                                 errors=falhas_brave, excluded_terms=TERMOS_BLOQUEADOS_POSTS)
         except Exception as e:
             print(f"   ⚠️  Erro: {e}")
-            erros.append(descrever_falha(filtro['nome'], e))
+            erros.append(describe_failure(filtro['nome'], e))
             continue
         # 429 = cota mensal da Brave esgotada ou buscas demais
         erros += [f"{filtro['nome']}: a Brave recusou a busca ({falha})." for falha in falhas_brave]
@@ -986,269 +913,41 @@ def buscar_vagas_inhire(db):
     print("\n🟣 INHIRE — iniciando varredura...")
     varrer_com_aviso(Source.INHIRE, _varrer_inhire, db)
 
-def _get_inhire(url, headers):
-    """GET na API da Inhire com uma nova tentativa: ela às vezes falha e volta logo em seguida."""
-    for tentativa in range(2):
-        try:
-            resp = requests.get(url, headers=headers, timeout=15, proxies=scraper_proxies(SCRAPER_PROXY))
-        except requests.RequestException:
-            if tentativa == 1:
-                raise
-        else:
-            if resp.status_code == 200 or "Tenant not found" in resp.text or tentativa == 1:
-                return resp
-        time.sleep(PAUSA_NOVA_TENTATIVA_INHIRE)
-
 def _varrer_inhire(db, erros):
-    headers = {
-        'User-Agent': USER_AGENT,
-    }
-    url_base = "https://api.inhire.app/job-posts/public/pages"
-
-    empresas = inhire_discovery.discover(
+    inhire.search_jobs(
         db,
-        queries=TERMOS_DESCOBERTA_INHIRE,
+        filters=FILTROS_INHIRE,
+        discovery_queries=TERMOS_DESCOBERTA_INHIRE,
         brave_api_key=BRAVE_API_KEY if USAR_BRAVE_DESCOBERTA_INHIRE else None,
-        every=timedelta(days=DIAS_DESCOBERTA_INHIRE),
+        discovery_every=timedelta(days=DIAS_DESCOBERTA_INHIRE),
+        retry_pause=PAUSA_NOVA_TENTATIVA_INHIRE,
+        max_removals=MAX_REMOCOES_INHIRE,
+        user_agent=USER_AGENT,
+        check=filtros_basicos,
+        send=registrar_e_enviar,
+        summarize=resumir_lista,
         errors=erros,
         proxy=SCRAPER_PROXY,
     )
-    print(f"   📋 {len(empresas)} empresas para verificar")
-    filtros = [(filtro, _titulo_do_filtro_inhire(filtro)) for filtro in FILTROS_INHIRE]
-    sem_resposta = []
-    erro_leitura = []
-    inexistentes = []
-
-    for empresa_slug in empresas:
-        print(f"\n   🏢 {empresa_slug.upper()}...")
-        headers['X-Tenant'] = empresa_slug
-        
-        try:
-            resp = _get_inhire(url_base, headers)
-            # Só conta com a resposta exata da Inhire: um 404 genérico (API fora
-            # do ar ou endereço mudado) não quer dizer que a empresa saiu
-            if resp.status_code == 404 and "Tenant not found" in resp.text:
-                print("   🗑️  Empresa não existe na Inhire")
-                inexistentes.append(empresa_slug)
-                continue
-            if resp.status_code != 200:
-                print(f"   🛑 HTTP {resp.status_code}")
-                sem_resposta.append(f"{empresa_slug} ({resp.status_code})")
-                continue
-                
-            dados = resp.json()
-            jobs = dados.get('jobsPage', [])
-            nome_empresa = dados.get('tenantName', empresa_slug.capitalize())
-            
-            if not jobs:
-                print("   🔚 Nenhuma vaga encontrada.")
-                continue
-
-            for filtro, titulo_do_filtro in filtros:
-                for job in jobs:
-                    if job.get('status') != 'published':
-                        continue
-
-                    # Fields may come as null: .get(key, default) does not cover that
-                    titulo = job.get('displayName') or 'Título Indisponível'
-                    if not titulo_do_filtro(titulo):
-                        continue
-
-                    if (job.get('workplaceType') or '').lower() != 'remote':
-                        continue
-                        
-                    job_id = job.get('jobId')
-                    titulo_slug = unicodedata.normalize('NFKD', titulo).encode('ascii', 'ignore').decode('utf-8')
-                    titulo_slug = re.sub(r'[^\w\s-]', '', titulo_slug).strip().lower()
-                    titulo_slug = re.sub(r'[-\s]+', '-', titulo_slug)
-                    link = f"https://{empresa_slug}.inhire.app/vagas/{job_id}/{titulo_slug}"
-                    
-                    bloqueada, motivo = filtros_basicos(titulo, nome_empresa)
-                    if bloqueada:
-                        print(f"   {motivo}")
-                        continue
-                        
-                    if db.is_known(link):
-                        continue
-                        
-                    local = job.get('location') or 'Não informado'
-                    data_f = datetime.now().strftime("%d/%m/%Y")
-                    
-                    mensagem = (
-                        f"🟣 <b>INHIRE — {filtro['nome']}</b>\n\n"
-                        f"💼 <b>Vaga:</b> {escapar(titulo)}\n"
-                        f"🏢 <b>Empresa:</b> {escapar(nome_empresa)}\n"
-                        f"📍 <b>Local:</b> {escapar(local)}\n"
-                        f"💻 <b>Modelo:</b> Remoto\n"
-                        f"📅 <b>Data (Descoberta):</b> {data_f}\n\n"
-                        f"🔗 <a href='{escapar(link)}'>Aplicar na Inhire</a>"
-                    )
-                    registrar_e_enviar(db, link, titulo, nome_empresa, data_f, mensagem, Source.INHIRE)
-                    
-        except requests.RequestException as e:
-            print(f"   ⚠️  Inhire não respondeu para {empresa_slug}: {e}")
-            sem_resposta.append(f"{empresa_slug} (sem resposta)")
-        except Exception as e:
-            print(f"   ⚠️  Erro ao ler vagas de {empresa_slug}: {e}")
-            erro_leitura.append(empresa_slug)
-
-    # Apaga no fim, e só se forem poucas: muitas de uma vez indica mudança na
-    # Inhire, e apagar esvaziaria o banco
-    if len(inexistentes) > MAX_REMOCOES_INHIRE:
-        erros.append(f"A Inhire disse que {len(inexistentes)} de {len(empresas)} empresas não existem. "
-                     "Parece uma mudança na Inhire, então nenhuma foi apagada.")
-    else:
-        for empresa_slug in inexistentes:
-            db.remove_inhire_tenant(empresa_slug)
-        if inexistentes:
-            print(f"   🗑️  {len(inexistentes)} empresas removidas da lista: {', '.join(inexistentes)}")
-
-    if sem_resposta:
-        erros.append(f"{len(sem_resposta)} de {len(empresas)} empresas não responderam: {resumir_lista(sem_resposta)}.")
-    if erro_leitura:
-        erros.append(f"Não foi possível ler as vagas de {len(erro_leitura)} de {len(empresas)} empresas "
-                     f"(a resposta veio num formato inesperado): {resumir_lista(erro_leitura)}.")
 
 # --- 8. SOLIDES ---
-
-def _solides_flight(pagina_html):
-    """Junta os blocos self.__next_f.push(...) da página Next.js num texto só."""
-    partes = []
-    for bloco in re.findall(r'self\.__next_f\.push\((\[.*?\])\)</script>', pagina_html, re.S):
-        try:
-            item = json.loads(bloco)
-        except ValueError:
-            continue
-        if len(item) > 1 and isinstance(item[1], str):
-            partes.append(item[1])
-    return "".join(partes)
-
-def _solides_textos(flight):
-    """Mapeia id -> texto das linhas "<id>:T<tam>,<texto>" do payload RSC.
-
-    Essas linhas não terminam em quebra de linha: o tamanho (hex, em bytes UTF-8)
-    é a única forma segura de saber onde o texto acaba.
-    """
-    dados = flight.encode('utf-8')
-    textos, pos = {}, 0
-    # O id pode vir vazio (ex: ":HL[...]", dicas de pré-carregamento)
-    padrao_linha = re.compile(rb'([0-9a-f]*):(T([0-9a-f]+),)?')
-    while pos < len(dados):
-        m = padrao_linha.match(dados, pos)
-        if m and m.group(2):
-            fim = m.end() + int(m.group(3), 16)
-            textos[m.group(1).decode()] = dados[m.end():fim].decode('utf-8', errors='ignore')
-            pos = fim
-        else:
-            fim = dados.find(b'\n', pos)
-            pos = len(dados) if fim == -1 else fim + 1
-    return textos
-
-def _solides_pagina(caminho, pagina, headers):
-    """Retorna (vagas, total_paginas, textos) lidos da página pública da Solides."""
-    url = f"https://vagas.solides.com.br/vagas/{caminho}"
-    for tentativa in range(2):
-        resp = requests.get(url, headers=headers, params={'page': pagina}, timeout=20,
-                            proxies=scraper_proxies(SCRAPER_PROXY))
-        if resp.status_code != 200:
-            raise FalhaFonte(f"o site recusou a busca ({resp.status_code})")
-        flight = _solides_flight(resp.text)
-        inicio = flight.find('"initialData":')
-        if inicio != -1:
-            break
-        if tentativa == 0:
-            time.sleep(PAUSA_NOVA_TENTATIVA_SOLIDES)
-    else:
-        # initialData is still missing after the retry: the page layout changed
-        m = re.search(r'<title[^>]*>(.*?)</title>', resp.text, re.S | re.I)
-        titulo = re.sub(r'\s+', ' ', m.group(1)).strip()[:100] if m else ''
-        titulo = titulo or '(sem título)'
-        tem_push = 'sim' if 'self.__next_f.push' in resp.text else 'não'
-        print(f"   🔍 Solides sem initialData: HTTP {resp.status_code}, {len(resp.text)} caracteres, "
-              f"título: {titulo}, self.__next_f.push: {tem_push}")
-        raise FalhaFonte("a página mudou de formato e o bot não conseguiu ler as vagas")
-    dados, _ = json.JSONDecoder().raw_decode(flight, inicio + len('"initialData":'))
-    return dados.get('data', []), dados.get('totalPages', 1), _solides_textos(flight)
 
 def buscar_vagas_solides(db):
     print("\n🟢 SOLIDES — iniciando varredura...")
     varrer_com_aviso(Source.SOLIDES, _varrer_solides, db)
 
 def _varrer_solides(db, erros):
-    headers = {
-        'User-Agent': USER_AGENT,
-    }
-
-    for filtro in FILTROS_SOLIDES:
-        print(f"\n   🔎 {filtro['nome']}...")
-
-        for pagina in range(1, 10):
-            try:
-                vagas, total_pages, textos = _solides_pagina(filtro['caminho'], pagina, headers)
-
-                if not vagas:
-                    print("   🔚 Sem mais vagas.")
-                    break
-
-                for vaga in vagas:
-                    # Campos podem vir null no JSON: .get(chave, padrão) não cobre esse caso
-                    titulo = (vaga.get('title') or 'Título Indisponível').strip()
-
-                    slug     = vaga.get('slug')
-                    vaga_id  = vaga.get('id')
-                    if not slug or not vaga_id:
-                        continue
-                    link = f"https://{slug}.vagas.solides.com.br/vaga/{vaga_id}"
-
-                    empresa = (vaga.get('companyName') or 'Empresa não informada').strip()
-                    bloqueada, motivo = filtros_basicos(titulo, empresa)
-                    if bloqueada:
-                        print(f"   {motivo}")
-                        continue
-
-                    if db.is_known(link):
-                        continue
-
-                    data_iso = vaga.get('createdAt', '')
-                    if data_iso:
-                        try:
-                            data_pub = datetime.strptime(data_iso[:10], "%Y-%m-%d")
-                            data_f = data_pub.strftime("%d/%m/%Y")
-                            if datetime.now() - data_pub > timedelta(days=DIAS_BUSCA_SOLIDES):
-                                print(f"   📅 Vaga antiga ({data_f}). Pulando.")
-                                continue
-                        except Exception:
-                            data_f = data_iso
-                    else:
-                        data_f = "Não informado"
-
-                    cidade_info = vaga.get('city') or {}
-                    estado_info = vaga.get('state') or {}
-                    local = f"{cidade_info.get('name') or ''} - {estado_info.get('code') or ''}".strip(" -")
-                    if not local:
-                        local = "Brasil"
-
-                    modelo_api = (vaga.get('jobType') or '').lower()
-                    modelo = modelo_api.capitalize() if modelo_api else "Não informado"
-
-                    mensagem = (
-                        f"🟢 <b>SOLIDES — {filtro['nome']}</b>\n\n"
-                        f"💼 <b>Vaga:</b> {escapar(titulo)}\n"
-                        f"🏢 <b>Empresa:</b> {escapar(empresa)}\n"
-                        f"📍 <b>Local:</b> {escapar(local)}\n"
-                        f"💻 <b>Modelo:</b> {escapar(modelo)}\n"
-                        f"📅 <b>Data:</b> {escapar(data_f)}\n\n"
-                        f"🔗 <a href='{escapar(link)}'>Aplicar na Solides</a>"
-                    )
-                    registrar_e_enviar(db, link, titulo, empresa, data_f, mensagem, Source.SOLIDES)
-
-                if pagina >= total_pages:
-                    break
-
-            except Exception as e:
-                print(f"   ⚠️  Erro: {e}")
-                erros.append(descrever_falha(filtro['nome'], e))
-                break
+    solides.search_jobs(
+        db,
+        filters=FILTROS_SOLIDES,
+        max_age_days=DIAS_BUSCA_SOLIDES,
+        retry_pause=PAUSA_NOVA_TENTATIVA_SOLIDES,
+        user_agent=USER_AGENT,
+        check=filtros_basicos,
+        send=registrar_e_enviar,
+        errors=erros,
+        proxy=SCRAPER_PROXY,
+    )
 
 # --- 9. REMOTAR ---
 
@@ -1322,6 +1021,9 @@ AVISO_FONTE_INTERROMPIDA = "A busca parou antes do fim (travou ou deu erro). Os 
 EXIT_STORE_UNREACHABLE = 75
 # The proxy (WARP) is not usable: no source runs, so no job site sees the VPS's own IP
 EXIT_PROXY_DOWN = 78
+# The run could not even start: nonzero so systemd (OnFailure) and the workflow notice it
+EXIT_MISSING_CREDENTIALS = 77
+EXIT_STORE_FAILED = 69
 AVISO_WARP_FORA = "Não consegui ligar o WARP, nenhuma busca foi feita."
 
 def parse_args(argv):
@@ -1350,7 +1052,7 @@ def main(argv=()):
     _queue_jobs = bool(args.source) and not args.send_now
     if not TOKEN or not CHAT_ID:
         print("❌ ERRO: Token do Telegram ou Chat ID não encontrados no arquivo .env!")
-        return
+        return EXIT_MISSING_CREDENTIALS
 
     try:
         db = from_env()
@@ -1363,7 +1065,7 @@ def main(argv=()):
             sys.exit(EXIT_STORE_UNREACHABLE)
         # Sem banco não dá para guardar o aviso: vai direto
         enviar_telegram(montar_aviso([(Source.BOT, f"Não foi possível abrir o banco de vagas, nenhuma busca foi feita: {e}")]))
-        return
+        return EXIT_STORE_FAILED
 
     if args.check_proxy:
         if SCRAPER_PROXY and warp_is_on(SCRAPER_PROXY):

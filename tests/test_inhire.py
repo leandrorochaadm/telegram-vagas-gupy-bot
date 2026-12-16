@@ -1,4 +1,4 @@
-"""Unit tests for the InHire job scan in main.py (tenant removal + Telegram error alert).
+"""Unit tests for the InHire job scan (inhire.py, run through main.py) (tenant removal + Telegram error alert).
 
 Run: python -m unittest discover -s tests -v
 """
@@ -12,6 +12,7 @@ from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+import inhire  # noqa: E402
 import inhire_discovery  # noqa: E402
 import main  # noqa: E402
 from fake_store import FakeStore  # noqa: E402
@@ -46,7 +47,7 @@ class BuscarVagasInhireTest(unittest.TestCase):
         self.cursor.executemany("INSERT INTO inhire_tenants VALUES (?, '2026-09-29')", [("acme",), ("beta",)])
         patches = [
             # Discovery already covered in test_inhire_discovery: return what is in the db
-            mock.patch.object(main.inhire_discovery, "discover",
+            mock.patch.object(inhire.inhire_discovery, "discover",
                               side_effect=lambda conn, cursor, **kw: inhire_discovery.load_tenants(cursor)),
             mock.patch.object(main, "enviar_telegram"),
             mock.patch.object(main, "registrar_e_enviar"),
@@ -177,7 +178,7 @@ class BackendAcrossRunsTest(unittest.TestCase):
         self.db = FakeStore()
         self.db.add_inhire_tenants(["acme"], NOW)
         patches = [
-            mock.patch.object(main.inhire_discovery, "discover",
+            mock.patch.object(inhire.inhire_discovery, "discover",
                               side_effect=lambda db, **kw: db.inhire_tenants()),
             mock.patch.object(main, "enviar_telegram", return_value=True),
             mock.patch.object(main.time, "sleep"),
@@ -209,13 +210,22 @@ class BackendAcrossRunsTest(unittest.TestCase):
         self.assertEqual(main._avisos, [])
 
 
+class UtcServerClock(datetime):
+    """02:00 UTC on 21/10, still 23:00 of 20/10 in Brasília. A naive now() is the UTC server's clock."""
+
+    @classmethod
+    def now(cls, tz=None):
+        instant = datetime(2026, 10, 21, 2, tzinfo=timezone.utc)
+        return instant.astimezone(tz) if tz else instant.replace(tzinfo=None)
+
+
 class BuscarVagasInhireStoreTest(unittest.TestCase):
     def setUp(self):
         self.db = FakeStore()
         self.db.add_inhire_tenants(["acme", "beta"], NOW)
         patches = [
             # Discovery already covered in test_inhire_discovery: return what is in the db
-            mock.patch.object(main.inhire_discovery, "discover",
+            mock.patch.object(inhire.inhire_discovery, "discover",
                               side_effect=lambda db, **kw: db.inhire_tenants()),
             mock.patch.object(main, "enviar_telegram"),
             mock.patch.object(main, "registrar_e_enviar"),
@@ -238,6 +248,14 @@ class BuscarVagasInhireStoreTest(unittest.TestCase):
         self.send.assert_called_once()
         self.assertIn("acme.inhire.app/vagas/1/", self.send.call_args.args[1])
         self.telegram.assert_not_called()
+
+    def test_message_date_is_the_brasilia_day(self):
+        with mock.patch.object(inhire, "datetime", UtcServerClock):
+            self.scan(jobs_page(job()), jobs_page(job(title="Designer")))
+        date, message = self.send.call_args.args[4:6]
+        self.assertEqual(date, "20/10/2026")
+        self.assertIn("20/10/2026", message)
+        self.assertNotIn("21/10/2026", message)
 
     def test_removes_tenant_only_when_inhire_says_it_does_not_exist(self):
         self.scan(response(404, '{"message":"Tenant not found"}'), jobs_page())
@@ -289,7 +307,7 @@ class BuscarVagasInhireStoreTest(unittest.TestCase):
                   "Back-end Kotlin", "Dev Java"]
         jobs = [job(title=title, job_id=str(n)) for n, title in enumerate(titles)]
         with mock.patch.object(main, "FILTROS_INHIRE",
-                               [{"nome": "BACKEND · REMOTO", "grupo": main.job_track.Track.BACKEND}]):
+                               [{"nome": "BACKEND · REMOTO", "grupo": inhire.job_track.Track.BACKEND}]):
             self.scan(jobs_page(*jobs), jobs_page())
         self.assertEqual([c.args[2] for c in self.send.call_args_list], titles[:5])
 

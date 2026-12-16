@@ -15,7 +15,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import main  # noqa: E402
 from fake_store import FakeStore  # noqa: E402
-from store import Collection, Source, StoreError, StoreFailure  # noqa: E402
+from store import UNKNOWN_COMPANY, Collection, Source, StoreError, StoreFailure  # noqa: E402
 
 SQLITE_REMOVED = "SQLite was replaced by the PocketBase store: the *StoreTest classes cover this"
 
@@ -86,6 +86,14 @@ class EnviarTelegramTest(unittest.TestCase):
     def test_network_error_returns_false(self):
         result, _ = self.post(main.requests.ConnectionError("down"))
         self.assertFalse(result)
+
+    def test_network_error_log_does_not_show_the_token(self):
+        error = main.requests.ConnectionError("Max retries exceeded with url: /botSECRET-TOKEN/sendMessage")
+        with mock.patch("builtins.print") as printed:
+            self.post(error)
+        log = " ".join(str(arg) for call in printed.call_args_list for arg in call.args)
+        self.assertNotIn("SECRET-TOKEN", log)
+        self.assertIn("ConnectionError", log)
 
 
 @unittest.skip(SQLITE_REMOVED)
@@ -394,6 +402,41 @@ class RegistrarEEnviarStoreTest(StoreAlertTestCase):
         self.assertEqual(self.db.count(Collection.QUEUED_JOBS), 0)
         self.assertEqual(list(self.db.sent), ["https://x/1"])
 
+    def queue_copies(self, company="Acme"):
+        for link, source in (("https://a/1", Source.GUPY), ("https://b/1", Source.LINKEDIN)):
+            self.db.queue_job(link, "Dev Flutter", company, "01/10", "msg " + link, source)
+
+    def test_refused_copy_is_closed_when_another_source_delivers_the_job(self):
+        self.queue_copies()
+        self.telegram.side_effect = [False, True]
+        main.send_queued_jobs(self.db)
+        self.assertCountEqual(self.db.sent, ["https://a/1", "https://b/1"])
+        self.assertEqual(self.db.count(Collection.QUEUED_JOBS), 0)
+        self.assertEqual(main._falhas_envio, [])
+
+    def test_refused_copy_stays_queued_when_it_cannot_be_saved(self):
+        self.queue_copies()
+        self.telegram.side_effect = [False, True]
+        save = self.db.mark_sent
+
+        def mark_sent(link, published, title):
+            if link == "https://a/1":
+                raise StoreError("down")
+            save(link, published, title)
+
+        with mock.patch.object(self.db, "mark_sent", side_effect=mark_sent):
+            main.send_queued_jobs(self.db)
+        self.assertEqual([job.link for job in self.db.queued_jobs()], ["https://a/1"])
+        self.assertEqual(main._falhas_envio, [])
+        self.assertEqual(main._avisos, [(Source.BOT, main.ALERT_DUPLICATE_NOT_SAVED.format(title="Dev Flutter"))])
+
+    def test_refused_job_without_company_is_not_closed_by_an_equal_title(self):
+        self.queue_copies(company="")
+        self.telegram.side_effect = [False, True]
+        main.send_queued_jobs(self.db)
+        self.assertEqual([job.link for job in self.db.queued_jobs()], ["https://a/1"])
+        self.assertEqual(len(main._falhas_envio), 1)
+
     def test_refused_queued_job_stays_queued(self):
         with mock.patch.object(main, "_queue_jobs", True):
             self.send()
@@ -682,6 +725,18 @@ class ProxyModesTest(StoreAlertTestCase):
         self.telegram.assert_not_called()
         self.assertEqual([j.link for j in self.db.queued_jobs()], ["https://a/1"])
 
+    def test_same_job_queued_by_two_sources_goes_out_once(self):
+        def finder(link, source):
+            return lambda db: main.registrar_e_enviar(db, link, "Dev Flutter", "Acme", "01/10", "msg", source)
+
+        self.run_main(["--source", "gupy"], buscar_vagas_gupy=finder("https://a/1", Source.GUPY))
+        self.run_main(["--source", "remotar"], buscar_vagas_remotar=finder("https://b/1", Source.REMOTAR))
+        self.telegram.assert_not_called()
+        main._enviados_sessao.clear()
+        self.run_main(["--send-jobs"])
+        self.telegram.assert_called_once_with("msg")
+        self.assertEqual(self.db.queued_jobs(), [])
+
     def test_send_now_needs_source(self):
         with self.assertRaises(SystemExit), mock.patch("sys.stderr"):
             main.parse_args(["--send-now"])
@@ -697,6 +752,72 @@ class ProxyModesTest(StoreAlertTestCase):
         os.environ[main.ENV_REQUIRE_SCRAPER_PROXY] = "TRUE"
         _, mocks = self.run_main(["--source", "gupy", "--send-now"], proxy="")
         mocks["buscar_vagas_gupy"].assert_called_once()
+
+
+class SessionDedupTest(StoreAlertTestCase):
+    def send(self, link, company="Acme"):
+        main.registrar_e_enviar(self.db, link, "Dev Flutter", company, "01/10", "msg " + link, Source.GUPY)
+
+    def test_refused_job_does_not_block_the_copy_from_another_source(self):
+        self.telegram.side_effect = [False, True]
+        self.send("https://a/1")
+        self.send("https://b/1")
+        self.assertEqual(self.telegram.call_count, 2)
+        self.assertFalse(self.db.is_sent("https://a/1"))
+        self.assertTrue(self.db.is_sent("https://b/1"))
+
+    def test_refused_copy_is_not_saved_either(self):
+        self.telegram.return_value = False
+        self.send("https://a/1")
+        self.send("https://b/1")
+        self.assertFalse(self.db.is_sent("https://a/1"))
+        self.assertFalse(self.db.is_sent("https://b/1"))
+
+    def test_jobs_without_company_are_deduplicated_only_by_link(self):
+        for company in ("", "   ", UNKNOWN_COMPANY, None):
+            with self.subTest(company=company):
+                main._enviados_sessao.clear()
+                self.telegram.reset_mock()
+                self.send(f"https://a/{company}", company)
+                self.send(f"https://b/{company}", company)
+                self.assertEqual(self.telegram.call_count, 2)
+
+    def test_same_link_without_company_goes_once(self):
+        self.send("https://a/1", UNKNOWN_COMPANY)
+        self.send("https://a/1", UNKNOWN_COMPANY)
+        self.assertEqual(self.telegram.call_count, 1)
+
+    def test_jobs_with_company_are_still_deduplicated(self):
+        self.send("https://a/1")
+        self.send("https://b/1")
+        self.assertEqual(self.telegram.call_count, 1)
+
+
+class StartupExitCodeTest(StoreAlertTestCase):
+    def run_main(self, argv=(), token="t", chat="c", **store_patch):
+        with mock.patch.object(main, "from_env", **(store_patch or {"return_value": self.db})), \
+             mock.patch.multiple(main, TOKEN=token, CHAT_ID=chat):
+            return main.main(list(argv))
+
+    def test_missing_token_or_chat_exits_with_error(self):
+        for token, chat in ((None, "c"), ("t", None)):
+            with self.subTest(token=token, chat=chat):
+                self.assertEqual(self.run_main(["--check-proxy"], token=token, chat=chat),
+                                 main.EXIT_MISSING_CREDENTIALS)
+        self.assertNotIn(main.EXIT_MISSING_CREDENTIALS, (0, main.EXIT_PROXY_DOWN, main.EXIT_STORE_UNREACHABLE))
+
+    def test_store_that_does_not_open_exits_with_error_and_alerts(self):
+        code = self.run_main(["--check-proxy"], side_effect=StoreError("down", StoreFailure.UNAVAILABLE))
+        self.assertEqual(code, main.EXIT_STORE_FAILED)
+        self.assertNotIn(main.EXIT_STORE_FAILED, (0, main.EXIT_PROXY_DOWN, main.EXIT_STORE_UNREACHABLE))
+        self.telegram.assert_called_once()
+
+    def test_unreachable_store_still_exits_75_when_deferred(self):
+        with self.assertRaises(SystemExit) as exit_:
+            self.run_main(["--source", "gupy", "--defer-unreachable"],
+                          side_effect=StoreError("down", StoreFailure.UNAVAILABLE))
+        self.assertEqual(exit_.exception.code, main.EXIT_STORE_UNREACHABLE)
+        self.telegram.assert_not_called()
 
 
 if __name__ == "__main__":

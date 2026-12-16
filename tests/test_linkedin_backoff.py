@@ -1,4 +1,4 @@
-"""Unit tests for the LinkedIn 429 backoff in main.py.
+"""Unit tests for the LinkedIn 429 backoff in linkedin_jobs.py (run through main.py).
 
 Run: python -m unittest discover -s tests -v
 """
@@ -11,6 +11,7 @@ from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+import linkedin_jobs  # noqa: E402
 import main  # noqa: E402
 from test_alerts import AlertTestCase, response  # noqa: E402
 from test_alerts import StoreAlertTestCase  # noqa: E402
@@ -228,13 +229,38 @@ class LinkedinDailySearchTest(StoreAlertTestCase):
     def run_linkedin(self, status=200):
         with mock.patch.object(main, "FILTROS_LINKEDIN", self.DAILY), \
              mock.patch.object(main, "PAGINAS_LINKEDIN", 1), \
-             mock.patch.object(main.requests, "get", return_value=response(status)) as get:
+             mock.patch.object(main.requests, "get", return_value=self.page(status)) as get:
             main.buscar_vagas_linkedin(self.db)
         return get.call_count
+
+    def page(self, status):
+        return linkedin_page("Dev Flutter 1") if status == 200 else response(status)
 
     def test_runs_only_once_a_day_after_succeeding(self):
         self.assertEqual(self.run_linkedin(), 1)
         self.assertEqual(self.run_linkedin(), 0)
+
+    def test_empty_first_page_is_a_failure_and_is_tried_again(self):
+        with mock.patch.object(self, "page", return_value=response(200)):
+            self.assertEqual(self.run_linkedin(), 1)
+        self.assertIsNone(self.db.brave_searched_at("linkedin_mobile"))
+        self.assertEqual(main._avisos,
+                         [(Source.LINKEDIN, "MOBILE: o LinkedIn não mostrou nenhuma vaga. Tento de novo depois.")])
+        self.assertEqual(self.run_linkedin(), 1)
+
+    def test_empty_later_page_still_marks_the_day(self):
+        with mock.patch.object(main, "FILTROS_LINKEDIN", self.DAILY), \
+             mock.patch.object(main, "PAGINAS_LINKEDIN", 2), \
+             mock.patch.object(main.requests, "get", side_effect=[linkedin_page("Dev Flutter 1"), response(200)]):
+            main.buscar_vagas_linkedin(self.db)
+        self.assertIsNotNone(self.db.brave_searched_at("linkedin_mobile"))
+        self.assertEqual(main._avisos, [])
+
+    def test_empty_first_page_of_a_non_daily_filter_does_not_alert(self):
+        with mock.patch.object(main, "FILTROS_LINKEDIN", FILTER), \
+             mock.patch.object(main.requests, "get", return_value=response(200)):
+            main.buscar_vagas_linkedin(self.db)
+        self.assertEqual(main._avisos, [])
 
     def test_refused_search_is_tried_again_in_the_next_round(self):
         self.run_linkedin(status=429)
@@ -247,8 +273,8 @@ class LinkedinDailySearchTest(StoreAlertTestCase):
     def test_day_follows_brasilia_time(self):
         # 02:00 UTC is still the previous day in Brasília
         self.db.set_brave_searched_at("linkedin_mobile", datetime(2026, 10, 21, 2, tzinfo=timezone.utc))
-        self.assertFalse(main.searched_today(self.db, "linkedin_mobile", datetime(2026, 10, 21, 12, tzinfo=timezone.utc)))
-        self.assertTrue(main.searched_today(self.db, "linkedin_mobile", datetime(2026, 10, 20, 12, tzinfo=timezone.utc)))
+        self.assertFalse(linkedin_jobs.searched_today(self.db, "linkedin_mobile", datetime(2026, 10, 21, 12, tzinfo=timezone.utc)))
+        self.assertTrue(linkedin_jobs.searched_today(self.db, "linkedin_mobile", datetime(2026, 10, 20, 12, tzinfo=timezone.utc)))
 
     def test_only_mobile_and_back_end_are_daily(self):
         self.assertEqual([f.get("diaria") for f in main.FILTROS_LINKEDIN], [None, "linkedin_mobile", "linkedin_backend"])

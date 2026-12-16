@@ -12,7 +12,7 @@ import requests
 
 from brt import BRT
 from http_proxy import scraper_proxies
-from store import Source, Store
+from store import UNKNOWN_COMPANY, Source, Store
 
 try:
     from bs4 import BeautifulSoup
@@ -69,7 +69,7 @@ def parse_cards(page_html: str) -> list[dict]:
         jobs.append({
             "link": BASE_URL + link_el["href"],
             "title": raw_title or "Título Indisponível",
-            "company": fields.get("company") or "Empresa não informada",
+            "company": fields.get("company") or UNKNOWN_COMPANY,
             "location": fields.get("location", ""),
             "salary": fields.get("salary", ""),
             "level": fields.get("level", ""),

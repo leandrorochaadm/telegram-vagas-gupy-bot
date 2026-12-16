@@ -1,5 +1,6 @@
-"""One round of the bot on the VPS: checks WARP, runs every source at once (each sends its jobs as found), sends the
-queue, fetches the pending job descriptions (only with WARP up), then sends the alerts.
+"""One round of the bot on the VPS: checks WARP, runs every source at once (each only queues its jobs), sends the
+queue (the same job from two sources goes out once), fetches the pending job descriptions (only with WARP up), then
+sends the alerts.
 
 Replaces the matrix + `finalizar` jobs of the GitHub workflow. Started by vagas-bot.service.
 """
@@ -139,7 +140,7 @@ def run_sources(spawn: Spawn, cgroup: Path | None, *, clock: Callable[[], float]
     procs: dict[Source, Popen] = {}
     pumps: list[threading.Thread] = []
     for source in sources:
-        proc = spawn(_python_main("--source", source.api_value, "--send-now"))
+        proc = spawn(_python_main("--source", source.api_value))
         procs[source] = proc
         if proc.stdout is not None:
             pump = threading.Thread(target=_pump, args=(source.api_value, proc.stdout), daemon=True)
@@ -184,14 +185,20 @@ def main(argv: Sequence[str] = (), *, spawn: Spawn = spawn_source, run: Run = ru
     # fetch_descriptions is off by default only so the older tests keep their exact step lists; __main__ turns it on.
     cgroup = cgroup_dir()
     proxy_code = run(_python_main("--check-proxy"))
-    if proxy_code != 0:
+    # A WARP outage is already alerted by --check-proxy; any other code means the check itself broke
+    check_failed = proxy_code not in (0, EXIT_PROXY_DOWN)
+    if check_failed:
+        log(f"❌ A checagem inicial falhou (código {proxy_code}): nenhuma fonte vai rodar.")
+    elif proxy_code == EXIT_PROXY_DOWN:
         log(f"❌ WARP fora do ar (código {proxy_code}): nenhuma fonte vai rodar.")
     else:
         outcomes = run_sources(spawn, cgroup)
         for source, outcome in outcomes.items():
             if outcome is not SourceOutcome.OK:
                 run(_python_main("--failed", source.api_value))
-    run(_python_main("--send-jobs"))
+    send_code = run(_python_main("--send-jobs"))
+    if send_code != 0:
+        log(f"❌ O envio das vagas falhou ou passou do tempo (código {send_code}).")
     if fetch_descriptions and proxy_code == 0:
         run(_python_main("--fetch-descriptions"), timeout=DESCRIPTIONS_TIMEOUT_S)  # exit code ignored on purpose
     alerts_code = run(_python_main("--send-alerts"))
@@ -199,7 +206,7 @@ def main(argv: Sequence[str] = (), *, spawn: Spawn = spawn_source, run: Run = ru
     if peak is not None:
         peak_gb = f"{peak / BYTES_PER_GB:.1f}".replace(".", ",")
         log(f"Pico de memória da rodada: {peak_gb} GB de {MEMORY_LIMIT_GB} GB")
-    return 0 if alerts_code == 0 else 1
+    return 0 if alerts_code == 0 and send_code == 0 and not check_failed else 1
 
 
 if __name__ == "__main__":
