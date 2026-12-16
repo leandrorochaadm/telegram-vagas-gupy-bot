@@ -10,6 +10,8 @@ from datetime import datetime
 
 import requests
 
+from brt import BRT
+from http_proxy import scraper_proxies
 from store import Source, Store
 
 try:
@@ -56,6 +58,9 @@ def parse_cards(page_html: str) -> list[dict]:
             continue
 
         title_el = card.find("h3")
+        # The "NOVA" badge sits inside the title; removing the word would also cut "INOVAÇÃO"
+        for badge in title_el.select(".new-label") if title_el else []:
+            badge.decompose()
         raw_title = title_el.get_text(strip=True) if title_el else ""
         if "vencida" in raw_title.lower():
             continue
@@ -63,7 +68,7 @@ def parse_cards(page_html: str) -> list[dict]:
         fields = _icon_fields(card)
         jobs.append({
             "link": BASE_URL + link_el["href"],
-            "title": raw_title.replace("NOVA", "").strip() or "Título Indisponível",
+            "title": raw_title or "Título Indisponível",
             "company": fields.get("company") or "Empresa não informada",
             "location": fields.get("location", ""),
             "salary": fields.get("salary", ""),
@@ -108,8 +113,6 @@ def search_jobs(db: Store, *, filters: list[dict], user_agent: str, send: Callab
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         "Accept-Language": "pt-BR,pt;q=0.9",
     }
-    proxies = {"http": proxy, "https": proxy} if proxy else None
-
     for job_filter in filters:
         name = job_filter["nome"]
         print(f"\n   🔎 {name}...")
@@ -118,7 +121,8 @@ def search_jobs(db: Store, *, filters: list[dict], user_agent: str, send: Callab
         for page in range(1, MAX_PAGES + 1):
             params = {} if page == 1 else {"page": page}
             try:
-                resp = requests.get(url, params=params, headers=headers, timeout=15, proxies=proxies)
+                resp = requests.get(url, params=params, headers=headers, timeout=15,
+                                    proxies=scraper_proxies(proxy))
                 if resp.status_code != 200:
                     print(f"   🛑 HTTP {resp.status_code}")
                     errors.append(f"{name}: o ProgramaThor recusou a busca ({resp.status_code}).")
@@ -129,20 +133,22 @@ def search_jobs(db: Store, *, filters: list[dict], user_agent: str, send: Callab
                     print("   🔚 Sem mais vagas.")
                     break
 
-                new_on_page = 0
+                new_on_page = known_on_page = 0
                 for job in jobs:
                     blocked, reason = check(job["title"], job["company"])
                     if blocked:
                         print(f"   {reason}")
                         continue
                     if db.is_known(job["link"]):
+                        known_on_page += 1
                         continue
                     new_on_page += 1
                     send(db, job["link"], job["title"], job["company"],
-                         datetime.now().strftime("%d/%m/%Y"), build_message(name, job), Source.PROGRAMATHOR)
+                         datetime.now(BRT).strftime("%d/%m/%Y"), build_message(name, job), Source.PROGRAMATHOR)
 
                 print(f"   📄 Página {page}: {len(jobs)} vagas, {new_on_page} novas.")
-                if new_on_page == 0:
+                # A page where the filters dropped everything says nothing about the next ones
+                if known_on_page and not new_on_page:
                     break
                 time.sleep(PAGE_INTERVAL)
 

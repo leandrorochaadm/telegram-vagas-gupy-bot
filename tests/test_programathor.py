@@ -75,8 +75,8 @@ class ParseCardsTest(unittest.TestCase):
         self.assertEqual(programathor.parse_cards(html), [])
 
     def test_strips_new_badge_from_title(self):
-        job, = programathor.parse_cards(page(card(title="NOVADev Flutter")))
-        self.assertEqual(job["title"], "Dev Flutter")
+        job, = programathor.parse_cards(page(card(title='INOVAÇÃO Dev Flutter<span class="new-label">NOVA</span>')))
+        self.assertEqual(job["title"], "INOVAÇÃO Dev Flutter")
 
 
 class BuildMessageTest(unittest.TestCase):
@@ -174,6 +174,11 @@ class SearchJobsWithStoreTest(unittest.TestCase):
         self.assertIs(args[0], self.db)
         self.assertEqual(args[1], self.LINK)
         self.assertIs(args[-1], Source.PROGRAMATHOR)
+
+    def test_reads_next_page_when_the_filters_dropped_the_whole_page(self):
+        java = card(href="/jobs/9-java", title="Desenvolvedor Java")
+        self.run_with([response(page(java)), response(page(card())), response(page())])
+        self.assertEqual(self.send.call_count, 1)
 
     def test_skips_marked_link_and_stops(self):
         self.db.mark_sent(self.LINK, "", "")
