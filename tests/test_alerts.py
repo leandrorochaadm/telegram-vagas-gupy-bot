@@ -254,7 +254,7 @@ class SourceErrorsTest(AlertTestCase):
         self.assertEqual(main._avisos, [("LINKEDIN", "FLUTTER: o LinkedIn recusou a busca (429).")])
 
     def test_linkedin_posts_brave_refusal_is_noted(self):
-        def refuse(api_key, query, pages, errors):
+        def refuse(api_key, query, pages, errors, excluded_terms):
             errors.append("código 429")
             return []
         with mock.patch.object(main, "BRAVE_API_KEY", "key"), \
@@ -537,7 +537,7 @@ class SourceErrorsStoreTest(StoreAlertTestCase):
         self.assertEqual(main._avisos, [(Source.LINKEDIN, "FLUTTER: o LinkedIn recusou a busca (429).")])
 
     def test_linkedin_posts_brave_refusal_is_noted(self):
-        def refuse(api_key, query, pages, errors):
+        def refuse(api_key, query, pages, errors, excluded_terms):
             errors.append("código 429")
             return []
         with mock.patch.object(main, "BRAVE_API_KEY", "key"), \
