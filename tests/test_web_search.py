@@ -13,6 +13,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import main  # noqa: E402
+import brave  # noqa: E402
+import job_track  # noqa: E402
 import web_search  # noqa: E402
 from fake_store import FakeStore  # noqa: E402
 from store import Source, StoreError  # noqa: E402
@@ -61,6 +63,11 @@ class ParseWebResultTest(unittest.TestCase):
                                            excluded_sites=["linkedin.com"])
         self.assertEqual(page["author"], "notlinkedin.com")
 
+    def test_date_is_shown_in_brasilia(self):
+        now = datetime(2026, 12, 16, 2, 0, tzinfo=timezone.utc)
+        page = web_search.parse_web_result(brave_result(page_age="2026-12-16T01:00:00"), now=now)
+        self.assertEqual(page["date"], "15/12/2026")
+
     def test_drops_pages_older_than_24h(self):
         self.assertIsNone(web_search.parse_web_result(brave_result(page_age=hours_ago(25))))
 
@@ -86,16 +93,16 @@ class FreshnessTest(unittest.TestCase):
 
 class SearchWebTest(unittest.TestCase):
 
-    @mock.patch("web_search.time.sleep")
-    @mock.patch("web_search.requests.get")
+    @mock.patch("brave.time.sleep")
+    @mock.patch("brave.requests.get")
     def test_week_search_keeps_five_day_old_page(self, get, _sleep):
         get.return_value = brave_response([brave_result(page_age=hours_ago(24 * 5))])
         pages = web_search.search_web("key", "flutter remoto", max_age_days=7)
         self.assertEqual(get.call_args.kwargs["params"]["freshness"], "pw")
         self.assertEqual(len(pages), 1)
 
-    @mock.patch("web_search.time.sleep")
-    @mock.patch("web_search.requests.get")
+    @mock.patch("brave.time.sleep")
+    @mock.patch("brave.requests.get")
     def test_sends_past_day_query_without_site_restriction(self, get, sleep):
         get.return_value = brave_response([brave_result()])
         pages = web_search.search_web("key", "flutter vaga", pages=3)
@@ -106,10 +113,10 @@ class SearchWebTest(unittest.TestCase):
         self.assertEqual(params["q"], "flutter vaga")
         self.assertEqual(params["freshness"], "pd")
         self.assertEqual(get.call_args.kwargs["headers"]["X-Subscription-Token"], "key")
-        sleep.assert_called_once_with(web_search.REQUEST_INTERVAL)
+        sleep.assert_called_once_with(brave.REQUEST_INTERVAL)
 
-    @mock.patch("web_search.time.sleep")
-    @mock.patch("web_search.requests.get")
+    @mock.patch("brave.time.sleep")
+    @mock.patch("brave.requests.get")
     def test_excludes_sites_in_query_and_results(self, get, _sleep):
         get.return_value = brave_response([brave_result(url="https://br.linkedin.com/posts/x-1"), brave_result()])
         pages = web_search.search_web("key", "flutter vaga remoto OR remota", excluded_sites=["linkedin.com"])
@@ -118,8 +125,8 @@ class SearchWebTest(unittest.TestCase):
                          "-site:linkedin.com flutter vaga remoto OR remota")
         self.assertEqual([p["author"] for p in pages], ["acme.com.br"])
 
-    @mock.patch("web_search.time.sleep")
-    @mock.patch("web_search.requests.get")
+    @mock.patch("brave.time.sleep")
+    @mock.patch("brave.requests.get")
     def test_pages_while_more_results(self, get, _sleep):
         get.side_effect = [brave_response([brave_result()], more=True),
                            brave_response([brave_result(url="https://other.com/vaga")])]
@@ -127,14 +134,14 @@ class SearchWebTest(unittest.TestCase):
         self.assertEqual(pages[-1]["link"], "https://other.com/vaga")
         self.assertEqual(get.call_args.kwargs["params"]["offset"], 1)
 
-    @mock.patch("web_search.time.sleep")
-    @mock.patch("web_search.requests.get")
+    @mock.patch("brave.time.sleep")
+    @mock.patch("brave.requests.get")
     def test_http_error_returns_empty(self, get, _sleep):
         get.return_value = brave_response([], status=429)
         self.assertEqual(web_search.search_web("key", "flutter vaga"), [])
 
-    @mock.patch("web_search.time.sleep")
-    @mock.patch("web_search.requests.get")
+    @mock.patch("brave.time.sleep")
+    @mock.patch("brave.requests.get")
     def test_http_error_is_reported(self, get, _sleep):
         get.return_value = brave_response([], status=429)
         errors = []
@@ -253,7 +260,7 @@ class MainWiringTest(unittest.TestCase):
         self.assertIn("github.com", main.SITES_EXCLUIDOS_WEB)
 
     def test_web_rule_accepts_job_without_vaga_word(self):
-        patterns = [web_search._word_pattern(g) for g in main.TERMOS_OBRIGATORIOS_WEB]
+        patterns = [job_track.whole_words(g) for g in main.TERMOS_OBRIGATORIOS_WEB]
         for text in ["desenvolvedor flutter · remoto", "dev flutter home-office", "flutter homeoffice"]:
             self.assertTrue(all(p.search(text) for p in patterns), text)
 

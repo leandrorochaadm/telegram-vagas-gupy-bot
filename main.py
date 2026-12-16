@@ -338,13 +338,7 @@ def _chave_sessao(titulo: str, empresa: str) -> str:
     normalizar = lambda s: re.sub(r'[^a-z0-9]', '', s.lower())
     return normalizar(titulo)[:60] + "|" + normalizar(empresa)[:30]
 
-def _padrao_termos(termos):
-    # Palavra inteira: o termo não pode estar colado em outra letra/número
-    # (evita "ios" em "negócios", "dio" em "médio", "go" em "Google")
-    alternativas = "|".join(re.escape(t.lower()) for t in sorted(set(termos), key=len, reverse=True))
-    return re.compile(rf"(?<!\w)(?:{alternativas})(?!\w)")
-
-_RE_POSTS      = [_padrao_termos(grupo) for grupo in TERMOS_OBRIGATORIOS_POSTS]
+_RE_POSTS      = [job_track.whole_words(grupo) for grupo in TERMOS_OBRIGATORIOS_POSTS]
 
 def post_relevante(texto):
     t = texto.lower()
@@ -669,7 +663,7 @@ def _titulo_do_filtro_inhire(filtro):
     grupo = filtro.get('grupo')
     if grupo is not None:
         return lambda titulo: job_track.track_of(titulo) is grupo
-    padrao = _padrao_termos([filtro['termo']])
+    padrao = job_track.whole_words([filtro['termo']])
     return lambda titulo: padrao.search(titulo.lower()) is not None
 
 def filtros_basicos(titulo, empresa=None):
@@ -1105,7 +1099,7 @@ def _varrer_inhire(db, erros):
                      "Parece uma mudança na Inhire, então nenhuma foi apagada.")
     else:
         for empresa_slug in inexistentes:
-            inhire_discovery.remove_tenant(db, empresa_slug)
+            db.remove_inhire_tenant(empresa_slug)
         if inexistentes:
             print(f"   🗑️  {len(inexistentes)} empresas removidas da lista: {', '.join(inexistentes)}")
 

@@ -5,6 +5,7 @@ is always Flutter, even when it also says "mobile" or "back-end", so no report t
 The bot sends only Flutter jobs to Telegram; mobile and back-end jobs are only kept for the analysis.
 """
 import re
+from collections.abc import Iterable
 from enum import StrEnum
 
 FLUTTER_TITLE_TERMS = ("flutter",)
@@ -42,9 +43,10 @@ class Track(StrEnum):
         return member
 
 
-def _whole_words(terms: tuple[str, ...]) -> re.Pattern[str]:
+def whole_words(terms: Iterable[str]) -> re.Pattern[str]:
+    """Any of the terms as a whole word; search it in lowercased text."""
     # A term cannot be glued to another letter or digit ("ios" in "negócios", "swift" in "swiftly")
-    alternatives = "|".join(re.escape(term) for term in sorted(terms, key=len, reverse=True))
+    alternatives = "|".join(re.escape(term) for term in sorted({t.lower() for t in terms}, key=len, reverse=True))
     return _whole_word_pattern(alternatives)
 
 
@@ -53,8 +55,8 @@ def _whole_word_pattern(pattern: str) -> re.Pattern[str]:
     return re.compile(rf"(?<!\w)(?:{pattern})(?!\w)")
 
 
-_FLUTTER = _whole_words(FLUTTER_TITLE_TERMS)
-_MOBILE = _whole_words(MOBILE_TITLE_TERMS)
+_FLUTTER = whole_words(FLUTTER_TITLE_TERMS)
+_MOBILE = whole_words(MOBILE_TITLE_TERMS)
 _BACKEND = _whole_word_pattern(BACKEND_TITLE_PATTERN)
 
 

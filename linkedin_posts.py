@@ -2,30 +2,20 @@
 
 LinkedIn's own content search requires a logged-in session, so posts are found
 by searching the web for `site:linkedin.com/posts` restricted to the last 24h.
-Free plan: $5 credit per month (~1,000 queries): https://brave.com/search/api/
 """
 import re
-import html
-import time
 from datetime import datetime, timedelta, timezone
 
-import requests
+from brave import BraveRefused, brave_pages, strip_tags
+from brt import BRT
 
-BRAVE_URL = "https://api.search.brave.com/res/v1/web/search"
-RESULTS_PER_PAGE = 20  # Brave maximum
-MAX_OFFSET = 9         # Brave accepts page offsets 0..9
 MAX_AGE = timedelta(hours=24)
-REQUEST_INTERVAL = 1.1  # safety margin between queries (Search plan allows 50/s)
 
 # Titles look like "Jane Doe on LinkedIn: text..." / "Jane Doe no LinkedIn: ..."
 # or "text... | Jane Doe"
 # Same post shows up as br.linkedin.com, pt.linkedin.com, linkedin.com...
 _RE_POST_URL = re.compile(r"^https?://(?:[a-z]{2,3}\.)?linkedin\.com(/posts/[^?#]+?)/?(?:[?#].*)?$", re.IGNORECASE)
 _RE_AUTHOR_PREFIX = re.compile(r"^(.+?)\s+(?:on|no|em)\s+LinkedIn\s*:", re.IGNORECASE)
-
-
-def _strip_tags(text: str) -> str:
-    return html.unescape(re.sub(r"<[^>]+>", "", text or "")).strip()
 
 
 def parse_author(title: str) -> str:
@@ -58,12 +48,12 @@ def parse_result(result: dict, now: datetime | None = None) -> dict | None:
     # freshness=pd filters by Brave's crawl date, so an old post may still slip in
     if published and now - published > MAX_AGE:
         return None
-    title = _strip_tags(result.get("title", ""))
+    title = strip_tags(result.get("title", ""))
     return {
         "link": link,
         "author": parse_author(title),
-        "text": f"{title} {_strip_tags(result.get('description', ''))}".strip(),
-        "date": (published or now).strftime("%d/%m/%Y"),
+        "text": f"{title} {strip_tags(result.get('description', ''))}".strip(),
+        "date": (published or now).astimezone(BRT).strftime("%d/%m/%Y"),
     }
 
 
@@ -79,26 +69,12 @@ def search_posts(api_key: str, query: str, pages: int = 1, errors: list[str] | N
     `excluded_terms` go into the query as `-term`, so their posts don't take result slots.
     When Brave refuses a page, the reason ("código 429") is appended to `errors`.
     """
-    headers = {"Accept": "application/json", "X-Subscription-Token": api_key}
+    params = {"q": build_query(query, excluded_terms), "freshness": "pd"}  # past day
     posts: list[dict] = []
-    for offset in range(min(pages, MAX_OFFSET + 1)):
-        params = {
-            "q": build_query(query, excluded_terms),
-            "count": RESULTS_PER_PAGE,
-            "offset": offset,
-            "freshness": "pd",  # past day
-        }
-        resp = requests.get(BRAVE_URL, params=params, headers=headers, timeout=15)
-        # Always wait: the next request may come from the next filter, not the next page
-        time.sleep(REQUEST_INTERVAL)
-        if resp.status_code != 200:
-            print(f"   🛑 Brave HTTP {resp.status_code}: {resp.text[:120]}")
-            if errors is not None:
-                errors.append(f"código {resp.status_code}")
-            break
-        data = resp.json()
-        results = data.get("web", {}).get("results", [])
-        posts += [p for p in map(parse_result, results) if p]
-        if not data.get("query", {}).get("more_results_available"):
-            break
+    try:
+        for results in brave_pages(api_key, params, pages):
+            posts += [p for p in map(parse_result, results) if p]
+    except BraveRefused as e:
+        if errors is not None:
+            errors.append(str(e))
     return posts

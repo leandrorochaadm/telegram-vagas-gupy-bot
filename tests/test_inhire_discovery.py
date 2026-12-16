@@ -109,6 +109,12 @@ class SearchBraveTest(unittest.TestCase):
         with mock.patch.object(inhire_discovery.requests, "get", side_effect=error):
             self.assertEqual(inhire_discovery.search_brave("key", "q"), (set(), "sem resposta"))
 
+    def test_invalid_json(self, _sleep):
+        page = response()
+        page.json.side_effect = inhire_discovery.requests.JSONDecodeError("bad", "", 0)
+        with mock.patch.object(inhire_discovery.requests, "get", return_value=page):
+            self.assertEqual(inhire_discovery.search_brave("key", "q"), (set(), "resposta ilegível"))
+
 
 def yahoo_ok(*tenants):
     return set(tenants), True
@@ -257,12 +263,6 @@ class DiscoverStoreTest(unittest.TestCase):
             "O Yahoo não respondeu a 2 de 3 buscas.",
             "A Brave falhou em 2 de 3 buscas (código 429).",
         ])
-
-    def test_remove_tenant(self):
-        with mock.patch.object(inhire_discovery, "search_yahoo", return_value=yahoo_ok("acme", "beta")):
-            self.discover(queries=["q1"])
-        inhire_discovery.remove_tenant(self.db, "acme")
-        self.assertEqual(inhire_discovery.load_tenants(self.db), ["beta"])
 
     def test_row_without_found_waits_the_full_interval(self):
         now = datetime.now(timezone.utc)

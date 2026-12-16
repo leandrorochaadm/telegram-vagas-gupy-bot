@@ -6,23 +6,20 @@ last `max_age_days` are found. Sites already covered by other sources (LinkedIn)
 left out with `-site:`. All settings come from main.py as parameters.
 """
 import html
-import re
-import time
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlsplit
 
 import requests
 
-from linkedin_posts import BRAVE_URL, MAX_OFFSET, REQUEST_INTERVAL, RESULTS_PER_PAGE, parse_page_age
+from brave import BraveRefused, brave_pages, strip_tags
+from brt import BRT
+from job_track import whole_words
+from linkedin_posts import parse_page_age
 from store import Source, Store
 
 SUMMARY_MAX_CHARS = 300
 # Brave only accepts these windows: past day, week, month and year
 _FRESHNESS = [(1, "pd"), (7, "pw"), (31, "pm"), (365, "py")]
-
-
-def _strip_tags(text: str) -> str:
-    return html.unescape(re.sub(r"<[^>]+>", "", text or "")).strip()
 
 
 def _on_site(host: str, sites: list[str]) -> bool:
@@ -53,13 +50,13 @@ def parse_web_result(result: dict, now: datetime | None = None, excluded_sites: 
     # freshness filters by Brave's crawl date, so an old page may still slip in
     if published and now - published > max_age:
         return None
-    title = _strip_tags(result.get("title", ""))
+    title = strip_tags(result.get("title", ""))
     return {
         "link": url.split("#", 1)[0],
         "author": host.removeprefix("www."),
-        "text": f"{title} {_strip_tags(result.get('description', ''))}".strip(),
+        "text": f"{title} {strip_tags(result.get('description', ''))}".strip(),
         # No page_age: the page may be days old, so don't show today's date
-        "date": published.strftime("%d/%m/%Y") if published else "Sem data",
+        "date": published.astimezone(BRT).strftime("%d/%m/%Y") if published else "Sem data",
     }
 
 
@@ -69,33 +66,17 @@ def search_web(api_key: str, query: str, pages: int = 1, excluded_sites: list[st
 
     When Brave refuses a page, the reason ("código 429") is appended to `errors`.
     """
-    headers = {"Accept": "application/json", "X-Subscription-Token": api_key}
+    params = {"q": build_query(query, excluded_sites), "freshness": freshness(max_age_days)}
     items: list[dict] = []
     max_age = timedelta(days=max_age_days)
-    for offset in range(min(pages, MAX_OFFSET + 1)):
-        params = {"q": build_query(query, excluded_sites), "count": RESULTS_PER_PAGE, "offset": offset,
-                  "freshness": freshness(max_age_days)}
-        resp = requests.get(BRAVE_URL, params=params, headers=headers, timeout=15)
-        # Always wait: the next request may come from the next filter, not the next page
-        time.sleep(REQUEST_INTERVAL)
-        if resp.status_code != 200:
-            print(f"   🛑 Brave HTTP {resp.status_code}: {resp.text[:120]}")
-            if errors is not None:
-                errors.append(f"código {resp.status_code}")
-            break
-        data = resp.json()
-        results = data.get("web", {}).get("results", [])
-        items += [item for r in results
-                  if (item := parse_web_result(r, excluded_sites=excluded_sites, max_age=max_age))]
-        if not data.get("query", {}).get("more_results_available"):
-            break
+    try:
+        for results in brave_pages(api_key, params, pages):
+            items += [item for r in results
+                      if (item := parse_web_result(r, excluded_sites=excluded_sites, max_age=max_age))]
+    except BraveRefused as e:
+        if errors is not None:
+            errors.append(str(e))
     return items
-
-
-def _word_pattern(terms: list[str]) -> re.Pattern:
-    # Whole word only, same rule as main.py ("ios" must not match "negócios")
-    alternatives = "|".join(re.escape(t.lower()) for t in sorted(set(terms), key=len, reverse=True))
-    return re.compile(rf"(?<!\w)(?:{alternatives})(?!\w)")
 
 
 def search_jobs(db: Store, *, api_key, filters, pages, excluded_sites, required_terms, ignored_companies, send,
@@ -115,8 +96,8 @@ def search_jobs(db: Store, *, api_key, filters, pages, excluded_sites, required_
         return
 
     print("\n🌐 WEB — iniciando varredura...")
-    patterns = [_word_pattern(group) for group in required_terms]
-    blocked = _word_pattern(blocked_terms) if blocked_terms else None
+    patterns = [whole_words(group) for group in required_terms]
+    blocked = whole_words(blocked_terms) if blocked_terms else None
     ignored = [company.lower() for company in ignored_companies]
 
     for web_filter in filters:

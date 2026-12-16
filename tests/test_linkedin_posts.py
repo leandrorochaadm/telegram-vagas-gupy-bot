@@ -12,7 +12,9 @@ from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+import brave  # noqa: E402
 import linkedin_posts  # noqa: E402
+from brt import BRT  # noqa: E402
 import main  # noqa: E402
 from fake_store import FakeStore  # noqa: E402
 from store import Source  # noqa: E402
@@ -60,7 +62,7 @@ class ParseTest(unittest.TestCase):
         self.assertEqual(post["author"], "Maria Souza")
         self.assertNotIn("<strong>", post["text"])
         self.assertIn("Riverpod", post["text"])
-        published = datetime.now(timezone.utc) - timedelta(hours=2)
+        published = datetime.now(BRT) - timedelta(hours=2)
         self.assertEqual(post["date"], published.strftime("%d/%m/%Y"))
 
     def test_parse_result_drops_posts_older_than_24h(self):
@@ -68,7 +70,7 @@ class ParseTest(unittest.TestCase):
 
     def test_parse_result_keeps_post_without_page_age(self):
         post = linkedin_posts.parse_result(brave_result(page_age=None))
-        self.assertEqual(post["date"], datetime.now(timezone.utc).strftime("%d/%m/%Y"))
+        self.assertEqual(post["date"], datetime.now(BRT).strftime("%d/%m/%Y"))
 
     def test_parse_page_age_with_offset(self):
         parsed = linkedin_posts.parse_page_age("2026-09-28T14:30:00Z")
@@ -86,8 +88,8 @@ class ParseTest(unittest.TestCase):
 
 class SearchPostsTest(unittest.TestCase):
 
-    @mock.patch("linkedin_posts.time.sleep")
-    @mock.patch("linkedin_posts.requests.get")
+    @mock.patch("brave.time.sleep")
+    @mock.patch("brave.requests.get")
     def test_sends_past_day_site_query(self, get, sleep):
         get.return_value = brave_response([brave_result()])
         posts = linkedin_posts.search_posts("key", "flutter vaga", pages=3)
@@ -99,17 +101,17 @@ class SearchPostsTest(unittest.TestCase):
         self.assertEqual(params["freshness"], "pd")
         self.assertEqual(get.call_args.kwargs["headers"]["X-Subscription-Token"], "key")
         # Waits even after the last page, so the next filter's query respects the rate limit
-        sleep.assert_called_once_with(linkedin_posts.REQUEST_INTERVAL)
+        sleep.assert_called_once_with(brave.REQUEST_INTERVAL)
 
-    @mock.patch("linkedin_posts.time.sleep")
-    @mock.patch("linkedin_posts.requests.get")
+    @mock.patch("brave.time.sleep")
+    @mock.patch("brave.requests.get")
     def test_excluded_terms_go_into_query(self, get, _sleep):
         get.return_value = brave_response([])
         linkedin_posts.search_posts("key", "flutter OR dart", excluded_terms=["netvagas"])
         self.assertEqual(get.call_args.kwargs["params"]["q"], "site:linkedin.com/posts -netvagas flutter OR dart")
 
-    @mock.patch("linkedin_posts.time.sleep")
-    @mock.patch("linkedin_posts.requests.get")
+    @mock.patch("brave.time.sleep")
+    @mock.patch("brave.requests.get")
     def test_pages_while_more_results(self, get, _sleep):
         get.side_effect = [brave_response([brave_result()], more=True),
                            brave_response([brave_result(url="https://www.linkedin.com/posts/x-2")])]
@@ -117,14 +119,14 @@ class SearchPostsTest(unittest.TestCase):
         self.assertEqual([p["link"] for p in posts][-1], "https://www.linkedin.com/posts/x-2")
         self.assertEqual(get.call_args.kwargs["params"]["offset"], 1)
 
-    @mock.patch("linkedin_posts.time.sleep")
-    @mock.patch("linkedin_posts.requests.get")
+    @mock.patch("brave.time.sleep")
+    @mock.patch("brave.requests.get")
     def test_http_error_returns_empty(self, get, _sleep):
         get.return_value = brave_response([], status=429)
         self.assertEqual(linkedin_posts.search_posts("key", "flutter vaga"), [])
 
-    @mock.patch("linkedin_posts.time.sleep")
-    @mock.patch("linkedin_posts.requests.get")
+    @mock.patch("brave.time.sleep")
+    @mock.patch("brave.requests.get")
     def test_http_error_is_reported(self, get, _sleep):
         get.return_value = brave_response([], status=429)
         errors = []

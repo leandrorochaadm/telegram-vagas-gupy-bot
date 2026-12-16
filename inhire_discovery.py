@@ -13,7 +13,7 @@ from urllib.parse import unquote
 import requests
 
 from http_proxy import scraper_proxies
-from linkedin_posts import BRAVE_URL, MAX_OFFSET, REQUEST_INTERVAL, RESULTS_PER_PAGE
+from brave import MAX_OFFSET, BraveRefused, brave_pages
 from store import Store
 
 YAHOO_URL = "https://search.yahoo.com/search"
@@ -70,36 +70,21 @@ def search_brave(api_key: str, query: str) -> tuple[set[str], str | None]:
 
     The second value explains why Brave stopped answering, or is None.
     """
-    headers = {"Accept": "application/json", "X-Subscription-Token": api_key}
     tenants: set[str] = set()
-    for offset in range(MAX_OFFSET + 1):
-        params = {"q": query, "count": RESULTS_PER_PAGE, "offset": offset}
-        try:
-            resp = requests.get(BRAVE_URL, params=params, headers=headers, timeout=15)
-        except requests.RequestException as e:
-            print(f"   🛑 Brave: {e}")
-            return tenants, "sem resposta"
-        finally:
-            time.sleep(REQUEST_INTERVAL)
-        if resp.status_code != 200:
-            print(f"   🛑 Brave HTTP {resp.status_code}: {resp.text[:120]}")
-            # 429 = monthly quota used up or too many requests
-            return tenants, f"código {resp.status_code}"
-        data = resp.json()
-        for result in data.get("web", {}).get("results", []):
-            tenants |= extract_tenants(result.get("url", ""))
-        if not data.get("query", {}).get("more_results_available"):
-            break
+    try:
+        for results in brave_pages(api_key, {"q": query}, MAX_OFFSET + 1):
+            for result in results:
+                tenants |= extract_tenants(result.get("url", ""))
+    except BraveRefused as e:
+        return tenants, str(e)
+    # Before RequestException: an invalid JSON body is both, and Brave did answer
+    except ValueError as e:
+        print(f"   🛑 Brave: {e}")
+        return tenants, "resposta ilegível"
+    except requests.RequestException as e:
+        print(f"   🛑 Brave: {e}")
+        return tenants, "sem resposta"
     return tenants, None
-
-
-def load_tenants(db: Store) -> list[str]:
-    return db.inhire_tenants()
-
-
-def remove_tenant(db: Store, slug: str) -> None:
-    """Forget a subdomain InHire no longer recognizes."""
-    db.remove_inhire_tenant(slug)
 
 
 def discovery_due(db: Store, every: timedelta, now: datetime | None = None) -> bool:
@@ -120,7 +105,7 @@ def discover(db: Store, *, queries: list[str], brave_api_key: str | None, every:
     """
     errors = [] if errors is None else errors
     if not discovery_due(db, every):
-        return load_tenants(db)
+        return db.inhire_tenants()
 
     print("\n🔎 INHIRE — procurando novas empresas...")
     found: set[str] = set()
@@ -143,7 +128,7 @@ def discover(db: Store, *, queries: list[str], brave_api_key: str | None, every:
         errors.append(f"A Brave falhou em {len(brave_errors)} de {len(queries)} buscas ({reasons}).")
 
     now = datetime.now(timezone.utc)
-    before = len(load_tenants(db))
+    before = len(db.inhire_tenants())
     db.add_inhire_tenants(sorted(found), now)
     # Saved even when nothing was found, so a blocked source is retried after
     # RETRY_AFTER instead of on every run
@@ -152,6 +137,6 @@ def discover(db: Store, *, queries: list[str], brave_api_key: str | None, every:
         errors.append("A busca não achou nenhuma empresa (o site de busca pode ter bloqueado o bot). "
                       "Nova tentativa amanhã.")
 
-    tenants = load_tenants(db)
+    tenants = db.inhire_tenants()
     print(f"   ✅ {len(tenants) - before} empresas novas ({len(tenants)} no total)")
     return tenants

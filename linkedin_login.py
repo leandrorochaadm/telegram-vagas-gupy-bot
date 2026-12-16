@@ -13,9 +13,10 @@ so a layout change never passes as "no posts today".
 import re
 import sys
 from bisect import bisect_left
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from urllib.parse import quote, urlencode, urlparse
 
+from brt import BRT
 from http_proxy import playwright_proxy
 
 SEARCH_URL = "https://www.linkedin.com/search/results/content/"
@@ -27,8 +28,6 @@ REDIRECT_LOOP_ERROR = "ERR_TOO_MANY_REDIRECTS"
 PAGE_TIMEOUT_MS = 45_000
 RESULTS_TIMEOUT_MS = 20_000  # search results load after the page itself
 SCROLL_WAIT_MS = 2_500       # each scroll loads the next batch of posts
-# Brazil has no daylight saving time since 2019
-BRT = timezone(timedelta(hours=-3))
 # Value LinkedIn writes over li_at when it ends the session
 DELETED_COOKIE_VALUES = ("", "delete me")
 # User agent platform matching the machine, so it agrees with the headers Chromium sends

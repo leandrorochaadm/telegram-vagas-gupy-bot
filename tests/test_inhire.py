@@ -178,7 +178,7 @@ class BackendAcrossRunsTest(unittest.TestCase):
         self.db.add_inhire_tenants(["acme"], NOW)
         patches = [
             mock.patch.object(main.inhire_discovery, "discover",
-                              side_effect=lambda db, **kw: inhire_discovery.load_tenants(db)),
+                              side_effect=lambda db, **kw: db.inhire_tenants()),
             mock.patch.object(main, "enviar_telegram", return_value=True),
             mock.patch.object(main.time, "sleep"),
         ]
@@ -216,7 +216,7 @@ class BuscarVagasInhireStoreTest(unittest.TestCase):
         patches = [
             # Discovery already covered in test_inhire_discovery: return what is in the db
             mock.patch.object(main.inhire_discovery, "discover",
-                              side_effect=lambda db, **kw: inhire_discovery.load_tenants(db)),
+                              side_effect=lambda db, **kw: db.inhire_tenants()),
             mock.patch.object(main, "enviar_telegram"),
             mock.patch.object(main, "registrar_e_enviar"),
             mock.patch.object(main, "filtros_basicos", return_value=(False, "")),
@@ -241,12 +241,12 @@ class BuscarVagasInhireStoreTest(unittest.TestCase):
 
     def test_removes_tenant_only_when_inhire_says_it_does_not_exist(self):
         self.scan(response(404, '{"message":"Tenant not found"}'), jobs_page())
-        self.assertEqual(inhire_discovery.load_tenants(self.db), ["beta"])
+        self.assertEqual(self.db.inhire_tenants(), ["beta"])
         self.telegram.assert_not_called()
 
     def test_generic_404_keeps_tenants_and_alerts(self):
         self.scan(*[response(404, "Not Found")] * 4)
-        self.assertEqual(inhire_discovery.load_tenants(self.db), ["acme", "beta"])
+        self.assertEqual(self.db.inhire_tenants(), ["acme", "beta"])
         self.telegram.assert_called_once()
         alert = self.telegram.call_args.args[0]
         self.assertIn("2 de 2 empresas não responderam", alert)
@@ -297,7 +297,7 @@ class BuscarVagasInhireStoreTest(unittest.TestCase):
         not_found = response(404, '{"message":"Tenant not found"}')
         with mock.patch.object(main, "MAX_REMOCOES_INHIRE", 1):
             self.scan(not_found, not_found)
-        self.assertEqual(inhire_discovery.load_tenants(self.db), ["acme", "beta"])
+        self.assertEqual(self.db.inhire_tenants(), ["acme", "beta"])
         alert = self.telegram.call_args.args[0]
         self.assertIn("2 de 2 empresas não existem", alert)
         self.assertIn("nenhuma foi apagada", alert)
@@ -306,7 +306,7 @@ class BuscarVagasInhireStoreTest(unittest.TestCase):
         not_found = response(404, '{"message":"Tenant not found"}')
         with mock.patch.object(main, "MAX_REMOCOES_INHIRE", 2):
             self.scan(not_found, not_found)
-        self.assertEqual(inhire_discovery.load_tenants(self.db), [])
+        self.assertEqual(self.db.inhire_tenants(), [])
         self.telegram.assert_not_called()
 
     def test_alert_lists_at_most_the_limit(self):
